@@ -1,0 +1,745 @@
+import sys
+import threading
+import collections
+import csv
+import os
+from datetime import datetime
+
+import numpy as np
+import sounddevice as sd
+
+try:
+    import FreeSimpleGUI as sg
+except ImportError:
+    try:
+        import PySimpleGUI as sg
+    except ImportError:
+        print("Fehler: Bitte 'pip install FreeSimpleGUI' ausfuehren.")
+        sys.exit(1)
+
+import config
+from audio_io import AudioIO, list_devices, find_device, list_input_devices, list_output_devices
+from anc_engine import FxLMSFilter
+from calibration import run_calibration, load_calibration
+from visualizer import Visualizer
+from pattern_db import PatternDB
+from pattern_learner import PatternLearner
+import noise_classifier as nc
+
+# ── Global state ──────────────────────────────────────────────────────────────
+audio_io: AudioIO = None
+anc_filter: FxLMSFilter = None
+visualizer: Visualizer = None
+pattern_db: PatternDB = None
+pattern_learner: PatternLearner = None
+_trittschall_count = 0
+_prev_rms = 0.0
+_match_pending = True
+_db_history: collections.deque = collections.deque(maxlen=60)
+_rms_history: collections.deque = collections.deque(maxlen=60)
+_current_input_rms: float = 0.0
+_rec_buffer: np.ndarray = None
+_rec_busy: bool = False
+_mic_gain: float = 1.0
+
+# ── Design tokens ─────────────────────────────────────────────────────────────
+_BG    = "#0d0d12"
+_SURF  = "#13131c"
+_SURF2 = "#1a1a28"
+_MUTE  = "#222234"
+_BORD  = "#22223a"
+_TEXT  = "#c0c0d8"
+_DIM   = "#50506a"
+_GRN   = "#00e872"
+_GATE  = "#0f2818"
+_GRID  = "#141420"
+_AXIS  = "#282838"
+_TICK  = "#353548"
+
+# Graph canvas geometry
+_GW, _GH     = 540, 100
+_GX0, _GX1   = -8,  60
+_GVY0, _GVY1 = -63,  3   # volume  y-range
+_GAY0, _GAY1 =  -3, 33   # attenuation y-range
+
+
+def _setup_theme():
+    sg.theme_add_new("RANC", {
+        "BACKGROUND":    _BG,
+        "TEXT":          _TEXT,
+        "INPUT":         _SURF2,
+        "TEXT_INPUT":    _TEXT,
+        "SCROLL":        _SURF2,
+        "BUTTON":        (_TEXT, _SURF2),
+        "PROGRESS":      (_GRN, _BG),
+        "BORDER":        1,
+        "SLIDER_DEPTH":  0,
+        "PROGRESS_DEPTH": 0,
+    })
+    sg.theme("RANC")
+
+
+# ── Device helpers ────────────────────────────────────────────────────────────
+def build_input_list():
+    try:
+        devs = list_input_devices()
+        names = [f"{d['index']}: {d['name']} [{d['hostapi']}]" for d in devs]
+        return names if names else ["(Kein Eingang gefunden)"]
+    except Exception:
+        return ["(Fehler beim Lesen der Geraete)"]
+
+
+def build_output_list():
+    try:
+        devs = list_output_devices()
+        names = [f"{d['index']}: {d['name']} [{d['hostapi']}]" for d in devs]
+        return names if names else ["(Kein Ausgang gefunden)"]
+    except Exception:
+        return ["(Fehler beim Lesen der Geraete)"]
+
+
+def device_index_from_selection(selection):
+    try:
+        return int(selection.split(":")[0])
+    except Exception:
+        return None
+
+
+# ── Audio callback ────────────────────────────────────────────────────────────
+def audio_callback(x_block):
+    global anc_filter, visualizer, pattern_learner, _trittschall_count, _prev_rms
+    global _match_pending, _current_input_rms, _mic_gain
+    if anc_filter is None:
+        return np.zeros(len(x_block), dtype=np.float32)
+    if _mic_gain != 1.0:
+        x_block = np.clip(x_block * _mic_gain, -1.0, 1.0)
+
+    if _match_pending and pattern_learner is not None:
+        match = pattern_learner.try_match_and_load(x_block)
+        if match is not None:
+            anc_filter.set_weights(match["weights"])
+            _match_pending = False
+        elif len(pattern_learner._audio_buf) >= 16:
+            _match_pending = False
+
+    y = anc_filter.run(x_block)
+
+    rms = float(np.sqrt(np.mean(x_block ** 2)))
+    _current_input_rms = rms
+    if _prev_rms > 1e-6:
+        rise_db = 20.0 * np.log10(max(rms / _prev_rms, 1e-10))
+        if rise_db > 20.0:
+            _trittschall_count += 1
+    _prev_rms = rms
+
+    if pattern_learner is not None:
+        status = anc_filter.get_status()
+        pattern_learner.feed(x_block, anc_filter.get_weights(), status["attenuation_db"])
+
+    if visualizer is not None:
+        status = anc_filter.get_status()
+        lat = audio_io.latency_ms if audio_io else 0.0
+        visualizer.update_data(x_block, y, lat, status["attenuation_db"])
+
+    return y.astype(np.float32)
+
+
+def log_status():
+    if anc_filter is None:
+        return
+    status = anc_filter.get_status()
+    file_exists = os.path.isfile(config.LOG_FILE)
+    with open(config.LOG_FILE, "a", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        if not file_exists:
+            writer.writerow(["timestamp", "attenuation_db", "events", "mu"])
+        writer.writerow([
+            datetime.now().isoformat(timespec="seconds"),
+            round(status["attenuation_db"], 2),
+            _trittschall_count,
+            round(status["mu"], 6),
+        ])
+
+
+# ── Layout ────────────────────────────────────────────────────────────────────
+def _sec(title):
+    return [sg.Text(title, font=("Segoe UI", 7, "bold"), text_color=_DIM,
+                    background_color=_BG, pad=((4, 0), (10, 1)))]
+
+
+def make_layout(input_list, output_list):
+    F  = ("Segoe UI", 9)
+    FB = ("Segoe UI", 9, "bold")
+    FH = ("Segoe UI", 8)
+    FL = ("Segoe UI", 12, "bold")
+
+    return [
+        # ── Header ───────────────────────────────────────────────────────────
+        [sg.Text("RANC", font=("Segoe UI", 13, "bold"), text_color=_TEXT,
+                 background_color=_BG, pad=((6, 0), (8, 0))),
+         sg.Text("Aktive Geraeuschdaempfung", font=("Segoe UI", 9),
+                 text_color=_DIM, background_color=_BG, pad=((4, 0), (9, 0)))],
+        [sg.HorizontalSeparator(color=_BORD, pad=((0, 0), (2, 6)))],
+
+        # ── Audio devices ─────────────────────────────────────────────────────
+        _sec("AUDIOGERAETE"),
+        [sg.Text("Eingang", size=(8, 1), font=F, text_color=_DIM, background_color=_BG),
+         sg.Combo(input_list, default_value=input_list[0], key="-INPUT-",
+                  size=(44, 1), readonly=True, font=F)],
+        [sg.Text("Ausgang", size=(8, 1), font=F, text_color=_DIM, background_color=_BG),
+         sg.Combo(output_list, default_value=output_list[0], key="-OUTPUT-",
+                  size=(44, 1), readonly=True, font=F)],
+        [sg.Text("Modus", size=(8, 1), font=F, text_color=_DIM, background_color=_BG),
+         sg.Radio("Bass-ANC  20-200 Hz", "MODE", default=True, key="-BASS-",
+                  font=F, background_color=_BG),
+         sg.Radio("Breitband  20-800 Hz", "MODE", key="-WIDE-",
+                  font=F, background_color=_BG)],
+        [sg.Text("Mic-Gain", size=(8, 1), font=F, text_color=_DIM, background_color=_BG),
+         sg.Slider(range=(1, 20), default_value=1, orientation="h", key="-MIC-GAIN-",
+                   size=(30, 14), enable_events=True, font=FH,
+                   background_color=_BG),
+         sg.Text("1x", key="-GAIN-LABEL-", size=(4, 1), font=FB,
+                 text_color=_GRN, background_color=_BG)],
+
+        [sg.HorizontalSeparator(color=_BORD, pad=((0, 0), (8, 6)))],
+
+        # ── Controls ──────────────────────────────────────────────────────────
+        [sg.Button("  START  ", button_color=(_BG, "#00aa44"), size=(11, 1),
+                   font=FB, key="START", border_width=0, pad=((4, 4), (0, 2))),
+         sg.Button("  STOP  ", button_color=(_BG, "#cc2222"), size=(11, 1),
+                   font=FB, key="STOP", border_width=0, pad=((0, 4), (0, 2))),
+         sg.Button("KALIBRIERUNG", button_color=(_TEXT, _MUTE), size=(14, 1),
+                   font=F, key="KALIBRIERUNG", border_width=0, pad=((0, 0), (0, 2)))],
+        [sg.Button("Aufnehmen (10s)", key="-REC-", size=(15, 1),
+                   button_color=(_TEXT, _MUTE), font=FH, border_width=0,
+                   pad=((4, 4), (2, 0))),
+         sg.Button("Wiedergeben", key="-PLAY-", size=(13, 1), disabled=True,
+                   button_color=(_DIM, _MUTE), font=FH, border_width=0,
+                   pad=((0, 0), (2, 0)))],
+
+        [sg.HorizontalSeparator(color=_BORD, pad=((0, 0), (8, 4)))],
+
+        # ── Live monitoring ───────────────────────────────────────────────────
+        _sec("LIVE-MONITORING"),
+        [sg.Text("●", key="-DOT-", text_color=_DIM, font=("Segoe UI", 16),
+                 background_color=_BG, pad=((4, 6), (0, 2))),
+         sg.Text("Bereit", key="-STATUS-", size=(30, 1), font=F,
+                 text_color=_DIM, background_color=_BG),
+         sg.Text("-- ms", key="-LATENCY-", text_color=_DIM, size=(9, 1),
+                 font=FH, background_color=_BG)],
+
+        [sg.Text("LAUTSTAERKE", font=("Segoe UI", 7, "bold"), text_color=_DIM,
+                 background_color=_BG, pad=((4, 8), (4, 0))),
+         sg.Text("-- dBFS", key="-VOL-", font=FL, text_color=_GRN,
+                 background_color=_BG, pad=((0, 0), (4, 0)))],
+        [sg.Graph(canvas_size=(_GW, _GH),
+                  graph_bottom_left=(_GX0, _GVY0), graph_top_right=(_GX1, _GVY1),
+                  background_color="#08080f", key="-GRAPH-VOL-",
+                  pad=((4, 0), (2, 8)))],
+
+        [sg.Text("DAEMPFUNG", font=("Segoe UI", 7, "bold"), text_color=_DIM,
+                 background_color=_BG, pad=((4, 8), (0, 0))),
+         sg.Text("-- dB", key="-ATT-", font=FL, text_color=_GRN,
+                 background_color=_BG),
+         sg.Text("", key="-ATT-PHASE-", text_color=_DIM, font=FH,
+                 background_color=_BG, pad=((10, 0), (0, 0)))],
+        [sg.ProgressBar(30, orientation="h", size=(65, 6), key="-ATT-BAR-",
+                        bar_color=(_GRN, "#0d0d18"), pad=((4, 0), (3, 4)))],
+        [sg.Graph(canvas_size=(_GW, _GH),
+                  graph_bottom_left=(_GX0, _GAY0), graph_top_right=(_GX1, _GAY1),
+                  background_color="#08080f", key="-GRAPH-",
+                  pad=((4, 0), (2, 4)))],
+
+        [sg.HorizontalSeparator(color=_BORD, pad=((0, 0), (6, 4)))],
+
+        # ── Intelligence ──────────────────────────────────────────────────────
+        _sec("SIGNAL-INTELLIGENZ"),
+        [sg.Text("Trittschall", size=(12, 1), font=F, text_color=_DIM, background_color=_BG),
+         sg.Text("0 Ereignisse", key="-TRITT-", font=F, background_color=_BG)],
+        [sg.Text("Muster", size=(12, 1), font=F, text_color=_DIM, background_color=_BG),
+         sg.Text("—", key="-PATTERN-", font=F, background_color=_BG)],
+        [sg.Text("Klassifikator", size=(12, 1), font=F, text_color=_DIM, background_color=_BG),
+         sg.Text("—", key="-CLASSIFIER-", font=F, text_color=_TEXT, background_color=_BG)],
+        [sg.Multiline("", key="-EVLOG-", size=(65, 4), disabled=True,
+                      autoscroll=True, background_color="#08080f",
+                      text_color="#404055", font=("Consolas", 8),
+                      pad=((4, 0), (6, 0)))],
+
+        [sg.HorizontalSeparator(color=_BORD, pad=((0, 0), (6, 6)))],
+
+        # ── Bottom actions ────────────────────────────────────────────────────
+        [sg.Button("Spektrum-Fenster", key="Spektrum-Fenster oeffnen", size=(17, 1),
+                   button_color=(_TEXT, _MUTE), font=FH, border_width=0,
+                   pad=((4, 4), (0, 6))),
+         sg.Button("Muster verwalten", key="Muster verwalten", size=(16, 1),
+                   button_color=(_TEXT, _MUTE), font=FH, border_width=0,
+                   pad=((0, 0), (0, 6)))],
+    ]
+
+
+# ── Pattern manager dialog ────────────────────────────────────────────────────
+def show_pattern_manager(db: PatternDB, main_window):
+    patterns = db.list_patterns()
+    if not patterns:
+        sg.popup("Noch keine Muster gespeichert.\n\n"
+                 "Muster werden nach 30 s stabiler Daempfung automatisch angelegt.",
+                 title="Muster-Datenbank", background_color=_SURF, text_color=_TEXT)
+        return
+
+    rows = [[p["name"], f"{p['avg_attenuation']:.1f} dB",
+             str(p["match_count"]), p["created_at"][:10]] for p in patterns]
+    ids = [p["id"] for p in patterns]
+
+    layout = [
+        [sg.Text("Gespeicherte Muster", font=("Segoe UI", 11, "bold"),
+                 text_color=_TEXT, background_color=_BG, pad=((4, 0), (8, 6)))],
+        [sg.Table(rows, headings=["Name", "Ø Daempfung", "Treffer", "Erstellt"],
+                  key="-TABLE-", select_mode=sg.TABLE_SELECT_MODE_BROWSE,
+                  auto_size_columns=True, num_rows=min(10, len(rows)),
+                  header_background_color=_SURF2, header_text_color=_DIM,
+                  background_color=_SURF, text_color=_TEXT,
+                  alternating_row_color=_SURF2,
+                  font=("Segoe UI", 9), pad=((4, 4), (0, 8)))],
+        [sg.Button("Umbenennen", button_color=(_TEXT, _SURF2),
+                   font=("Segoe UI", 9), border_width=0, pad=((4, 4), (0, 6))),
+         sg.Button("Loeschen", button_color=(_BG, "#cc2222"),
+                   font=("Segoe UI", 9), border_width=0, pad=((0, 4), (0, 6))),
+         sg.Button("Schliessen", button_color=(_TEXT, _MUTE),
+                   font=("Segoe UI", 9), border_width=0, pad=((0, 0), (0, 6)))],
+    ]
+    win = sg.Window("Muster-Datenbank", layout, modal=True, finalize=True,
+                    background_color=_BG)
+    while True:
+        ev, vals = win.read()
+        if ev in (sg.WIN_CLOSED, "Schliessen"):
+            break
+        sel = vals.get("-TABLE-", [])
+        if not sel:
+            sg.popup("Bitte zuerst ein Muster auswaehlen.", title="Hinweis",
+                     background_color=_SURF, text_color=_TEXT)
+            continue
+        pid = ids[sel[0]]
+        pname = patterns[sel[0]]["name"]
+        if ev == "Umbenennen":
+            new_name = sg.popup_get_text(f"Neuer Name fuer '{pname}':",
+                                          default_text=pname,
+                                          background_color=_SURF, text_color=_TEXT)
+            if new_name and new_name.strip():
+                db.rename_pattern(pid, new_name.strip())
+                patterns[sel[0]]["name"] = new_name.strip()
+                rows[sel[0]][0] = new_name.strip()
+                win["-TABLE-"].update(rows)
+        elif ev == "Loeschen":
+            if sg.popup_yes_no(f"Muster '{pname}' wirklich loeschen?",
+                               title="Bestaetigung",
+                               background_color=_SURF, text_color=_TEXT) == "Yes":
+                db.delete_pattern(pid)
+                rows.pop(sel[0])
+                ids.pop(sel[0])
+                patterns.pop(sel[0])
+                win["-TABLE-"].update(rows)
+    win.close()
+
+
+# ── Graph renderers ───────────────────────────────────────────────────────────
+def _redraw_vol_graph(window):
+    g = window["-GRAPH-VOL-"]
+    g.erase()
+    g.draw_line((0, _GVY0), (0, _GVY1), color=_AXIS)
+    for y, lbl in [(0, "0"), (-20, "-20"), (-40, "-40"), (-60, "-60")]:
+        g.draw_line((-1.2, y), (0, y), color=_TICK)
+        g.draw_text(lbl, (-1.5, y), color=_DIM, font=("Segoe UI", 6),
+                    text_location=sg.TEXT_LOCATION_RIGHT)
+    g.draw_text("dBFS", (-1.5, 2), color=_TICK, font=("Segoe UI", 6),
+                text_location=sg.TEXT_LOCATION_RIGHT)
+    g.draw_line((0, -40), (59, -40), color=_GATE)
+    g.draw_line((0, -20), (59, -20), color=_GRID)
+    g.draw_text("0s",  (1,  -61), color=_TICK, font=("Segoe UI", 6))
+    g.draw_text("30s", (58, -61), color=_TICK, font=("Segoe UI", 6),
+                text_location=sg.TEXT_LOCATION_RIGHT)
+    pts = list(_rms_history)
+    if len(pts) < 2:
+        return
+    for i in range(1, len(pts)):
+        x1, y1 = i - 1, max(_GVY0 + 0.5, min(_GVY1 - 0.5, pts[i - 1]))
+        x2, y2 = i,     max(_GVY0 + 0.5, min(_GVY1 - 0.5, pts[i]))
+        g.draw_line((x1, y1), (x2, y2),
+                    color=_GRN if pts[i] > -40.0 else "#1a6632", width=2)
+
+
+def _redraw_graph(window):
+    g = window["-GRAPH-"]
+    g.erase()
+    g.draw_line((0, _GAY0), (0, _GAY1), color=_AXIS)
+    for y, lbl in [(0, "0"), (10, "10"), (20, "20"), (30, "30")]:
+        g.draw_line((-1.2, y), (0, y), color=_TICK)
+        g.draw_text(lbl, (-1.5, y), color=_DIM, font=("Segoe UI", 6),
+                    text_location=sg.TEXT_LOCATION_RIGHT)
+    g.draw_text("dB", (-1.5, 31), color=_TICK, font=("Segoe UI", 6),
+                text_location=sg.TEXT_LOCATION_RIGHT)
+    g.draw_line((0,  0), (59,  0), color=_GRID)
+    g.draw_line((0,  8), (59,  8), color=_GATE)
+    g.draw_line((0, 20), (59, 20), color=_GRID)
+    g.draw_text("0s",  (1,  -2), color=_TICK, font=("Segoe UI", 6))
+    g.draw_text("30s", (58, -2), color=_TICK, font=("Segoe UI", 6),
+                text_location=sg.TEXT_LOCATION_RIGHT)
+    pts = list(_db_history)
+    if len(pts) < 2:
+        return
+    for i in range(1, len(pts)):
+        x1, y1 = i - 1, max(_GAY0 + 0.5, min(_GAY1 - 0.5, pts[i - 1]))
+        x2, y2 = i,     max(_GAY0 + 0.5, min(_GAY1 - 0.5, pts[i]))
+        g.draw_line((x1, y1), (x2, y2),
+                    color=_GRN if pts[i] >= 8.0 else "#1a6632", width=2)
+
+
+# ── Main ──────────────────────────────────────────────────────────────────────
+def main():
+    global audio_io, anc_filter, visualizer, pattern_db, pattern_learner
+    global _trittschall_count, _match_pending, _db_history, _rms_history
+    global _rec_buffer, _rec_busy, _mic_gain
+
+    def _append_log(window, msg):
+        ts = datetime.now().strftime("%H:%M:%S")
+        window["-EVLOG-"].update(f"[{ts}] {msg}\n", append=True)
+
+    _setup_theme()
+    input_list  = build_input_list()
+    output_list = build_output_list()
+    window = sg.Window(
+        "RANC  —  Aktive Geraeuschdaempfung",
+        make_layout(input_list, output_list),
+        finalize=True, resizable=False, background_color=_BG,
+    )
+
+    pattern_db = PatternDB()
+    n_patterns = len(pattern_db.list_patterns())
+    if n_patterns:
+        window["-STATUS-"].update(f"Bereit — {n_patterns} Muster in Datenbank",
+                                  text_color=_DIM)
+
+    cal = load_calibration()
+    if cal:
+        window["-STATUS-"].update(
+            f"Kalibrierung vom {cal.get('measured_at', '?')} geladen",
+            text_color=_DIM)
+
+    def _meter_tick():
+        window.write_event_value("-METER-", None)
+        t = threading.Timer(0.5, _meter_tick)
+        t.daemon = True
+        t.start()
+    threading.Timer(0.5, _meter_tick).start()
+
+    def _log_tick():
+        if audio_io and audio_io.is_running():
+            log_status()
+        t = threading.Timer(60.0, _log_tick)
+        t.daemon = True
+        t.start()
+
+    while True:
+        event, values = window.read(timeout=500)
+
+        if event in (sg.WIN_CLOSED, None):
+            break
+
+        # ── START ─────────────────────────────────────────────────────────────
+        elif event == "START":
+            try:
+                in_idx  = device_index_from_selection(values["-INPUT-"])
+                out_idx = device_index_from_selection(values["-OUTPUT-"])
+                freq_high = 800 if values["-WIDE-"] else config.FREQ_HIGH
+
+                cal = load_calibration()
+                fl  = cal["filter_length"] if cal else config.FILTER_LENGTH
+                mu  = cal["mu"]            if cal else config.MU
+
+                anc_filter = FxLMSFilter(
+                    filter_length=fl, mu=mu,
+                    freq_low=config.FREQ_LOW, freq_high=freq_high,
+                )
+                anc_filter.start()
+                _trittschall_count = 0
+                _db_history.clear()
+                _rms_history.clear()
+
+                audio_io = AudioIO(input_device=in_idx, output_device=out_idx,
+                                   process_callback=audio_callback)
+                audio_io.start()
+
+                if visualizer is None:
+                    visualizer = Visualizer()
+
+                pattern_learner = PatternLearner(pattern_db)
+                _match_pending  = True
+
+                def _on_matched(name, score):
+                    window.write_event_value("-PATTERN_MATCH-", (name, score))
+                def _on_saved(name):
+                    window.write_event_value("-PATTERN_SAVED-", name)
+                def _on_protected(label, reason):
+                    window.write_event_value("-PROTECTED-", (label, reason))
+
+                pattern_learner.on_pattern_matched  = _on_matched
+                pattern_learner.on_pattern_saved    = _on_saved
+                pattern_learner.on_signal_protected = _on_protected
+
+                window["-DOT-"].update(text_color=_GRN)
+                window["-STATUS-"].update("Aktiv", text_color=_TEXT)
+                window["-PATTERN-"].update("— (suche...)")
+                threading.Timer(60.0, _log_tick).start()
+
+            except Exception as e:
+                sg.popup_error(f"Fehler beim Starten:\n{e}", title="Fehler",
+                               background_color=_SURF, text_color=_TEXT)
+
+        # ── STOP ──────────────────────────────────────────────────────────────
+        elif event == "STOP":
+            # audio_io.stop() blockiert bis zum Fade-out → eigener Thread verhindert GUI-Freeze
+            def _do_stop():
+                try:
+                    if audio_io:
+                        audio_io.stop()
+                except Exception:
+                    pass
+                if anc_filter:
+                    anc_filter.stop()
+                if pattern_learner:
+                    pattern_learner.reset()
+                window.write_event_value("-STOP_DONE-", None)
+
+            threading.Thread(target=_do_stop, daemon=True).start()
+            window["-STATUS-"].update("Wird gestoppt...", text_color=_DIM)
+
+        elif event == "-STOP_DONE-":
+            window["-DOT-"].update(text_color="#cc2222")
+            window["-STATUS-"].update("Gestoppt", text_color=_DIM)
+            window["-PATTERN-"].update("—")
+
+        # ── KALIBRIERUNG ──────────────────────────────────────────────────────
+        elif event == "KALIBRIERUNG":
+            # Guard: Kalibrierung während laufendem ANC würde den Audio-Stream stören
+            if audio_io and audio_io.is_running():
+                sg.popup_error(
+                    "ANC läuft noch.\nBitte zuerst STOP drücken, dann kalibrieren.",
+                    title="Fehler", background_color=_SURF, text_color=_TEXT,
+                )
+                continue
+            dev_idx = device_index_from_selection(values["-INPUT-"])
+            out_idx = device_index_from_selection(values["-OUTPUT-"])
+            if dev_idx is None or out_idx is None:
+                sg.popup_error("Bitte zuerst Ein- und Ausgabegeraet auswaehlen.",
+                               title="Fehler", background_color=_SURF, text_color=_TEXT)
+                continue
+            window["-STATUS-"].update("Kalibrierung laeuft...", text_color=_DIM)
+            window.refresh()
+
+            def _do_cal(idx=dev_idx, oidx=out_idx):
+                try:
+                    result = run_calibration(
+                        idx,
+                        status_callback=lambda m: window.write_event_value("-CAL_MSG-", m),
+                        output_device=oidx,
+                    )
+                    window.write_event_value("-CAL_DONE-", result)
+                except Exception as ex:
+                    window.write_event_value("-CAL_ERR-", str(ex))
+
+            threading.Thread(target=_do_cal, daemon=True).start()
+
+        elif event == "-CAL_MSG-":
+            window["-STATUS-"].update(values[event], text_color=_DIM)
+
+        elif event == "-CAL_DONE-":
+            r = values[event]
+            snr        = r.get("snr_db", "?")
+            quality_ok = r.get("quality_ok", True)
+            snr_label  = f"{snr} dB  ✓ OK" if quality_ok else f"{snr} dB  ✗ ZU SCHWACH"
+            warn = "" if quality_ok else (
+                "\n\nWARNUNG: Signal zu schwach fuer zuverlaessige Kalibrierung.\n"
+                "→ Lautstaerke der Box erhoehen\n"
+                "→ Mikrofon naeher an die Box stellen\n"
+                "→ ASIO4ALL-Mixer pruefen (Ausgang aktiv?)"
+            )
+            sg.popup(
+                f"Kalibrierung abgeschlossen!\n\n"
+                f"Mikrofon-Peak:     {r.get('mic_peak_dbfs', '?')} dBFS\n"
+                f"Rauschboden:       {r.get('noise_floor_dbfs', '?')} dBFS\n"
+                f"SNR:               {snr_label}\n\n"
+                f"Filterlaenge:      {r['filter_length']}\n"
+                f"mu:                {r['mu']}\n"
+                f"Raumverstaerkung:  {r['room_gain']:.3f}"
+                f"{warn}",
+                title="Kalibrierung",
+                background_color=_SURF, text_color=_TEXT,
+            )
+            window["-STATUS-"].update(
+                "Kalibrierung gespeichert" if quality_ok else "Kalibrierung: Signal schwach!",
+                text_color=_DIM,
+            )
+
+        elif event == "-CAL_ERR-":
+            sg.popup_error(f"Kalibrierung fehlgeschlagen:\n{values[event]}", title="Fehler",
+                           background_color=_SURF, text_color=_TEXT)
+            window["-STATUS-"].update("Bereit", text_color=_DIM)
+
+        # ── MIC-GAIN ──────────────────────────────────────────────────────────
+        elif event == "-MIC-GAIN-":
+            _mic_gain = float(values["-MIC-GAIN-"])
+            window["-GAIN-LABEL-"].update(f"{_mic_gain:.0f}x")
+
+        # ── AUFNEHMEN ─────────────────────────────────────────────────────────
+        elif event == "-REC-":
+            if _rec_busy:
+                continue
+            in_idx = device_index_from_selection(values["-INPUT-"])
+            if in_idx is None:
+                sg.popup_error("Bitte zuerst Eingabegeraet auswaehlen.", title="Fehler",
+                               background_color=_SURF, text_color=_TEXT)
+                continue
+            if audio_io and audio_io.is_running():
+                sg.popup_error("ANC stoppen vor der Aufnahme.", title="Fehler",
+                               background_color=_SURF, text_color=_TEXT)
+                continue
+            _rec_busy = True
+            window["-REC-"].update(disabled=True, text="Aufnahme...")
+            window["-PLAY-"].update(disabled=True)
+            window["-STATUS-"].update("Nehme 10 Sekunden auf...", text_color=_DIM)
+
+            def _do_rec(idx=in_idx):
+                global _rec_buffer, _rec_busy
+                try:
+                    n   = int(config.SAMPLE_RATE * 10.0)
+                    buf = sd.rec(n, samplerate=config.SAMPLE_RATE, channels=1,
+                                 device=idx, dtype="float32")
+                    sd.wait()
+                    _rec_buffer = buf[:, 0]
+                    window.write_event_value("-REC_DONE-", None)
+                except Exception as ex:
+                    _rec_busy = False
+                    window.write_event_value("-REC_ERR-", str(ex))
+
+            threading.Thread(target=_do_rec, daemon=True).start()
+
+        elif event == "-REC_DONE-":
+            _rec_busy = False
+            window["-REC-"].update(disabled=False, text="Aufnehmen (10s)")
+            window["-PLAY-"].update(disabled=False)
+            peak_dbfs = 20.0 * np.log10(max(float(np.max(np.abs(_rec_buffer))), 1e-10))
+            rms_dbfs  = 20.0 * np.log10(max(float(np.sqrt(np.mean(_rec_buffer ** 2))), 1e-10))
+            window["-STATUS-"].update(f"Aufnahme fertig — Peak {peak_dbfs:.1f} dBFS",
+                                      text_color=_DIM)
+            _append_log(window, f"Aufnahme 10s: Peak={peak_dbfs:.1f} dBFS  RMS={rms_dbfs:.1f} dBFS")
+
+        elif event == "-REC_ERR-":
+            _rec_busy = False
+            window["-REC-"].update(disabled=False, text="Aufnehmen (10s)")
+            sg.popup_error(f"Aufnahme fehlgeschlagen:\n{values[event]}", title="Fehler",
+                           background_color=_SURF, text_color=_TEXT)
+
+        # ── WIEDERGEBEN ───────────────────────────────────────────────────────
+        elif event == "-PLAY-":
+            if _rec_buffer is None:
+                continue
+            out_idx = device_index_from_selection(values["-OUTPUT-"])
+            if out_idx is None:
+                sg.popup_error("Bitte zuerst Ausgabegeraet auswaehlen.", title="Fehler",
+                               background_color=_SURF, text_color=_TEXT)
+                continue
+
+            def _do_play(buf=_rec_buffer, idx=out_idx, gain=_mic_gain):
+                try:
+                    amplified = np.clip(buf * gain, -1.0, 1.0)
+                    sd.play(amplified, samplerate=config.SAMPLE_RATE, device=idx)
+                    sd.wait()
+                    window.write_event_value("-PLAY_DONE-", None)
+                except Exception as ex:
+                    window.write_event_value("-PLAY_ERR-", str(ex))
+
+            threading.Thread(target=_do_play, daemon=True).start()
+            window["-STATUS-"].update("Wiedergabe laeuft...", text_color=_DIM)
+
+        elif event == "-PLAY_DONE-":
+            window["-STATUS-"].update("Wiedergabe beendet", text_color=_DIM)
+
+        elif event == "-PLAY_ERR-":
+            sg.popup_error(f"Wiedergabe fehlgeschlagen:\n{values[event]}", title="Fehler",
+                           background_color=_SURF, text_color=_TEXT)
+
+        # ── SPEKTRUM ──────────────────────────────────────────────────────────
+        elif event == "Spektrum-Fenster oeffnen":
+            if visualizer is None:
+                visualizer = Visualizer()
+            visualizer.start()
+
+        # ── MUSTER VERWALTEN ──────────────────────────────────────────────────
+        elif event == "Muster verwalten":
+            show_pattern_manager(pattern_db, window)
+
+        # ── PATTERN CALLBACKS ─────────────────────────────────────────────────
+        elif event == "-PATTERN_MATCH-":
+            name, score = values[event]
+            window["-PATTERN-"].update(f"{name}  ({score:.0%})")
+            window["-STATUS-"].update(f"Muster geladen: {name}", text_color=_TEXT)
+            _append_log(window, f"Muster erkannt: {name} ({score:.0%})")
+
+        elif event == "-PATTERN_SAVED-":
+            name = values[event]
+            window["-PATTERN-"].update(f"{name}  (neu)")
+            window["-STATUS-"].update(f"Neues Muster gespeichert: {name}", text_color=_TEXT)
+            _append_log(window, f"Neues Muster gespeichert: {name}")
+
+        elif event == "-PROTECTED-":
+            label, reason = values[event]
+            color = "#ff9900" if label == nc.SPEECH else "#aa44ff"
+            window["-CLASSIFIER-"].update(
+                f"{nc.label_de(label)} — nicht gespeichert", text_color=color)
+            _append_log(window, f"Geschuetzt: {nc.label_de(label)} — {reason}")
+
+        # ── METER TICK ────────────────────────────────────────────────────────
+        elif event == "-METER-":
+            if anc_filter and audio_io and audio_io.is_running():
+                s   = anc_filter.get_status()
+                att = s["attenuation_db"]
+                window["-ATT-"].update(f"{att:.1f} dB")
+                window["-ATT-BAR-"].update(current_count=int(min(att, 30)))
+                window["-ATT-PHASE-"].update(
+                    "(Lernphase...)" if anc_filter.is_learning() else "")
+                window["-LATENCY-"].update(f"{audio_io.latency_ms:.1f} ms")
+                window["-TRITT-"].update(f"{_trittschall_count} Ereignisse")
+                _db_history.append(att)
+                _redraw_graph(window)
+                dbfs = 20.0 * np.log10(max(_current_input_rms, 1e-10))
+                _rms_history.append(dbfs)
+                window["-VOL-"].update(f"{dbfs:.1f} dBFS")
+                _redraw_vol_graph(window)
+                if pattern_learner:
+                    pname, pscore = pattern_learner.get_current_pattern()
+                    if pname:
+                        window["-PATTERN-"].update(f"{pname}  ({pscore:.0%})")
+                    lbl, conf, _ = pattern_learner.get_last_classification()
+                    if lbl == nc.NUISANCE:
+                        window["-CLASSIFIER-"].update("Stoergeraeusch erkannt",
+                                                       text_color=_GRN)
+                    elif lbl not in (nc.SPEECH, nc.MUSIC, nc.UNKNOWN):
+                        window["-CLASSIFIER-"].update(nc.label_de(lbl),
+                                                       text_color=_DIM)
+
+    # ── Cleanup ───────────────────────────────────────────────────────────────
+    try:
+        if audio_io and audio_io.is_running():
+            audio_io.stop()
+        if anc_filter:
+            anc_filter.stop()
+        if visualizer:
+            visualizer.stop()
+        if pattern_db:
+            pattern_db.close()
+    except Exception:
+        pass
+    window.close()
+
+
+if __name__ == "__main__":
+    main()

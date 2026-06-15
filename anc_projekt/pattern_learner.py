@@ -1,0 +1,149 @@
+import threading
+import collections
+import queue
+from datetime import datetime
+
+import numpy as np
+
+from pattern_db import PatternDB, extract_fingerprint
+import noise_classifier as nc
+import config
+
+CONVERGENCE_ATT_DB = 8.0
+CONVERGENCE_SECS = 8.0       # Trittschall ist kurz (5-10 Schritte ≈ 5-10 s)
+MATCH_THRESHOLD = 0.85
+AUDIO_HISTORY_BLOCKS = 16
+
+
+class PatternLearner:
+    def __init__(self, db: PatternDB):
+        self._db = db
+        self._lock = threading.Lock()
+        self._audio_buf = collections.deque(maxlen=AUDIO_HISTORY_BLOCKS)
+        self._stable_since = None
+        self._current_id = None
+        self._current_name = None
+        self._current_score = 0.0
+        self._last_label = nc.UNKNOWN
+        self._last_confidence = 0.0
+        self._last_reason = ""
+
+        self.on_pattern_matched = None    # fn(name, score)
+        self.on_pattern_saved = None      # fn(name)
+        self.on_signal_protected = None   # fn(label, reason) — Stimme/Musik erkannt
+
+        # Queue für FFT-Aufgaben: Audio-Thread steckt nur Snapshots rein,
+        # Background-Thread übernimmt die rechenintensive Fingerprint-Berechnung.
+        self._fp_queue = queue.Queue(maxsize=4)
+        _t = threading.Thread(target=self._fp_worker, daemon=True)
+        _t.start()
+
+    def feed(self, audio_block, weights, attenuation_db):
+        """Aus Audio-Thread aufrufen. Nur Block puffern – kein FFT hier."""
+        with self._lock:
+            self._audio_buf.append(audio_block.copy())
+            if len(self._audio_buf) < AUDIO_HISTORY_BLOCKS:
+                return
+            # Snapshot für den Background-Thread – Lock wird danach sofort freigegeben
+            snapshot = list(self._audio_buf)
+        try:
+            self._fp_queue.put_nowait((snapshot, weights, attenuation_db))
+        except queue.Full:
+            pass  # Ältere Frames verwerfen wenn Background-Thread nicht mitkommt
+
+    def _fp_worker(self):
+        """Background-Thread: berechnet Fingerprint und prüft Konvergenz."""
+        while True:
+            snapshot, weights, attenuation_db = self._fp_queue.get()
+            try:
+                fp = extract_fingerprint(snapshot)
+                with self._lock:
+                    self._check_convergence(fp, weights, attenuation_db)
+            except Exception:
+                pass  # Fehler im Hintergrund-Thread nie propagieren
+
+    def try_match_and_load(self, audio_block):
+        """
+        Einmalig nach Start — laedt passende Filtergewichte aus DB.
+        Klassifiziert zuerst; gibt None zurueck wenn kein Stoergeraeusch.
+        """
+        self._audio_buf.append(audio_block.copy())
+        if len(self._audio_buf) < AUDIO_HISTORY_BLOCKS:
+            return None
+
+        label, conf, reason = nc.classify(list(self._audio_buf))
+        with self._lock:
+            self._last_label, self._last_confidence, self._last_reason = label, conf, reason
+
+        if label != nc.NUISANCE:
+            if label in (nc.SPEECH, nc.MUSIC) and self.on_signal_protected:
+                self.on_signal_protected(label, reason)
+            return None
+
+        fp = extract_fingerprint(list(self._audio_buf))
+        match = self._db.find_best_match(fp, MATCH_THRESHOLD)
+        if match:
+            with self._lock:
+                self._current_id = match["id"]
+                self._current_name = match["name"]
+                self._current_score = match["score"]
+            self._db.update_usage(match["id"], 0.0)
+            if self.on_pattern_matched:
+                self.on_pattern_matched(match["name"], match["score"])
+            return match
+        return None
+
+    def reset(self):
+        with self._lock:
+            self._audio_buf.clear()
+            self._stable_since = None
+            self._current_id = None
+            self._current_name = None
+            self._current_score = 0.0
+
+    def get_current_pattern(self):
+        with self._lock:
+            return self._current_name, self._current_score
+
+    def get_last_classification(self):
+        with self._lock:
+            return self._last_label, self._last_confidence, self._last_reason
+
+    def _check_convergence(self, fingerprint, weights, attenuation_db):
+        if attenuation_db < CONVERGENCE_ATT_DB:
+            self._stable_since = None
+            return
+        now = datetime.now().timestamp()
+        if self._stable_since is None:
+            self._stable_since = now
+            return
+        if now - self._stable_since < CONVERGENCE_SECS:
+            return
+        self._stable_since = now
+
+        label, conf, reason = nc.classify(list(self._audio_buf))
+        self._last_label, self._last_confidence, self._last_reason = label, conf, reason
+
+        if label != nc.NUISANCE:
+            if label in (nc.SPEECH, nc.MUSIC) and self.on_signal_protected:
+                self.on_signal_protected(label, reason)
+            return
+
+        match = self._db.find_best_match(fingerprint, MATCH_THRESHOLD)
+        if match:
+            self._db.update_usage(match["id"], attenuation_db)
+            self._db.update_weights(match["id"], weights)
+            if self._current_id != match["id"]:
+                self._current_id = match["id"]
+                self._current_name = match["name"]
+                self._current_score = match["score"]
+                if self.on_pattern_matched:
+                    self.on_pattern_matched(match["name"], match["score"])
+        else:
+            name = f"Muster {datetime.now().strftime('%d.%m %H:%M')}"
+            self._db.save_pattern(name, fingerprint, weights, attenuation_db,
+                                  noise_type=nc.NUISANCE, confidence=round(conf, 3))
+            self._current_name = name
+            self._current_score = 1.0
+            if self.on_pattern_saved:
+                self.on_pattern_saved(name)
