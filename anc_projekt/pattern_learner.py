@@ -57,21 +57,34 @@ class PatternLearner:
             snapshot, weights, attenuation_db = self._fp_queue.get()
             try:
                 fp = extract_fingerprint(snapshot)
+                # BUG-09 fix: _check_convergence returns callback info; fire AFTER lock release
                 with self._lock:
-                    self._check_convergence(fp, weights, attenuation_db)
+                    cb = self._check_convergence(fp, weights, attenuation_db)
+                if cb:
+                    cb_type, cb_args = cb
+                    if cb_type == "protected" and self.on_signal_protected:
+                        self.on_signal_protected(*cb_args)
+                    elif cb_type == "matched" and self.on_pattern_matched:
+                        self.on_pattern_matched(*cb_args)
+                    elif cb_type == "saved" and self.on_pattern_saved:
+                        self.on_pattern_saved(*cb_args)
             except Exception:
                 pass  # Fehler im Hintergrund-Thread nie propagieren
 
-    def try_match_and_load(self, audio_block):
+    def try_match_and_load(self):
         """
         Einmalig nach Start — laedt passende Filtergewichte aus DB.
-        Klassifiziert zuerst; gibt None zurueck wenn kein Stoergeraeusch.
+        Muss aus einem Hintergrund-Thread (NICHT Audio-Callback) aufgerufen werden.
+        Setzt voraus, dass feed() bereits AUDIO_HISTORY_BLOCKS Bloecke gepuffert hat.
+        BUG-02 fix: kein audio_block-Argument mehr; BUG-03 fix: Lock um _audio_buf-Zugriff.
         """
-        self._audio_buf.append(audio_block.copy())
-        if len(self._audio_buf) < AUDIO_HISTORY_BLOCKS:
-            return None
+        # BUG-03 fix: _audio_buf unter Lock lesen
+        with self._lock:
+            if len(self._audio_buf) < AUDIO_HISTORY_BLOCKS:
+                return None
+            snapshot = list(self._audio_buf)
 
-        label, conf, reason = nc.classify(list(self._audio_buf))
+        label, conf, reason = nc.classify(snapshot)
         with self._lock:
             self._last_label, self._last_confidence, self._last_reason = label, conf, reason
 
@@ -80,7 +93,7 @@ class PatternLearner:
                 self.on_signal_protected(label, reason)
             return None
 
-        fp = extract_fingerprint(list(self._audio_buf))
+        fp = extract_fingerprint(snapshot)
         match = self._db.find_best_match(fp, MATCH_THRESHOLD)
         if match:
             with self._lock:
@@ -110,24 +123,29 @@ class PatternLearner:
             return self._last_label, self._last_confidence, self._last_reason
 
     def _check_convergence(self, fingerprint, weights, attenuation_db):
+        """
+        Muss unter self._lock aufgerufen werden.
+        BUG-09 fix: feuert KEINE Callbacks direkt — gibt stattdessen
+        (typ, args) zurück; Aufrufer feuert den Callback NACH Lock-Freigabe.
+        """
         if attenuation_db < CONVERGENCE_ATT_DB:
             self._stable_since = None
-            return
+            return None
         now = datetime.now().timestamp()
         if self._stable_since is None:
             self._stable_since = now
-            return
+            return None
         if now - self._stable_since < CONVERGENCE_SECS:
-            return
+            return None
         self._stable_since = now
 
         label, conf, reason = nc.classify(list(self._audio_buf))
         self._last_label, self._last_confidence, self._last_reason = label, conf, reason
 
         if label != nc.NUISANCE:
-            if label in (nc.SPEECH, nc.MUSIC) and self.on_signal_protected:
-                self.on_signal_protected(label, reason)
-            return
+            if label in (nc.SPEECH, nc.MUSIC):
+                return ("protected", (label, reason))
+            return None
 
         match = self._db.find_best_match(fingerprint, MATCH_THRESHOLD)
         if match:
@@ -137,13 +155,12 @@ class PatternLearner:
                 self._current_id = match["id"]
                 self._current_name = match["name"]
                 self._current_score = match["score"]
-                if self.on_pattern_matched:
-                    self.on_pattern_matched(match["name"], match["score"])
+                return ("matched", (match["name"], match["score"]))
         else:
             name = f"Muster {datetime.now().strftime('%d.%m %H:%M')}"
             self._db.save_pattern(name, fingerprint, weights, attenuation_db,
                                   noise_type=nc.NUISANCE, confidence=round(conf, 3))
             self._current_name = name
             self._current_score = 1.0
-            if self.on_pattern_saved:
-                self.on_pattern_saved(name)
+            return ("saved", (name,))
+        return None

@@ -8,8 +8,10 @@ import numpy as np
 
 import config
 
-DB_FILE = "noise_patterns.db"
-WEIGHTS_DIR = os.path.join("noise_db", "weights")
+# BUG-01 fix: absolute paths relative to this source file (not CWD)
+_DIR = os.path.dirname(os.path.abspath(__file__))
+DB_FILE = os.path.join(_DIR, "noise_patterns.db")
+WEIGHTS_DIR = os.path.join(_DIR, "noise_db", "weights")
 
 
 def extract_fingerprint(audio_blocks, sample_rate=None):

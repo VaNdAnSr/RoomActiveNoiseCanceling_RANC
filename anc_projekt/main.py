@@ -3,6 +3,7 @@ import threading
 import collections
 import csv
 import os
+import time
 from datetime import datetime
 
 import numpy as np
@@ -34,7 +35,8 @@ pattern_db: PatternDB = None
 pattern_learner: PatternLearner = None
 _trittschall_count = 0
 _prev_rms = 0.0
-_match_pending = True
+# BUG-05 fix: flag to prevent timer-chain multiplication on repeated START
+_log_timer_active = False
 _db_history: collections.deque = collections.deque(maxlen=60)
 _rms_history: collections.deque = collections.deque(maxlen=60)
 _current_input_rms: float = 0.0
@@ -108,19 +110,14 @@ def device_index_from_selection(selection):
 # ── Audio callback ────────────────────────────────────────────────────────────
 def audio_callback(x_block):
     global anc_filter, visualizer, pattern_learner, _trittschall_count, _prev_rms
-    global _match_pending, _current_input_rms, _mic_gain
+    global _current_input_rms, _mic_gain
     if anc_filter is None:
         return np.zeros(len(x_block), dtype=np.float32)
     if _mic_gain != 1.0:
         x_block = np.clip(x_block * _mic_gain, -1.0, 1.0)
 
-    if _match_pending and pattern_learner is not None:
-        match = pattern_learner.try_match_and_load(x_block)
-        if match is not None:
-            anc_filter.set_weights(match["weights"])
-            _match_pending = False
-        elif len(pattern_learner._audio_buf) >= 16:
-            _match_pending = False
+    # BUG-02 fix: try_match_and_load() moved out of audio callback (FFT verboten hier).
+    # Initiales DB-Lookup laeuft jetzt einmalig in einem Startup-Hintergrundthread.
 
     y = anc_filter.run(x_block)
 
@@ -396,7 +393,7 @@ def _redraw_graph(window):
 # ── Main ──────────────────────────────────────────────────────────────────────
 def main():
     global audio_io, anc_filter, visualizer, pattern_db, pattern_learner
-    global _trittschall_count, _match_pending, _db_history, _rms_history
+    global _trittschall_count, _log_timer_active, _db_history, _rms_history
     global _rec_buffer, _rec_busy, _mic_gain
 
     def _append_log(window, msg):
@@ -412,11 +409,20 @@ def main():
         finalize=True, resizable=False, background_color=_BG,
     )
 
-    pattern_db = PatternDB()
-    n_patterns = len(pattern_db.list_patterns())
-    if n_patterns:
-        window["-STATUS-"].update(f"Bereit — {n_patterns} Muster in Datenbank",
-                                  text_color=_DIM)
+    # BUG-08 fix: DB-Fehler als deutsches Popup, kein Crash
+    try:
+        pattern_db = PatternDB()
+        n_patterns = len(pattern_db.list_patterns())
+        if n_patterns:
+            window["-STATUS-"].update(f"Bereit — {n_patterns} Muster in Datenbank",
+                                      text_color=_DIM)
+    except Exception as _db_err:
+        sg.popup_error(
+            f"Muster-Datenbank konnte nicht geöffnet werden:\n{_db_err}\n\n"
+            "Muster-Lernen ist deaktiviert.",
+            title="Datenbankfehler", background_color=_SURF, text_color=_TEXT,
+        )
+        pattern_db = None
 
     cal = load_calibration()
     if cal:
@@ -432,11 +438,15 @@ def main():
     threading.Timer(0.5, _meter_tick).start()
 
     def _log_tick():
+        # BUG-05 fix: check flag so stopped chains don't restart themselves
+        if not _log_timer_active:
+            return
         if audio_io and audio_io.is_running():
             log_status()
-        t = threading.Timer(60.0, _log_tick)
-        t.daemon = True
-        t.start()
+        if _log_timer_active:
+            t = threading.Timer(60.0, _log_tick)
+            t.daemon = True
+            t.start()
 
     while True:
         event, values = window.read(timeout=500)
@@ -471,24 +481,39 @@ def main():
                 if visualizer is None:
                     visualizer = Visualizer()
 
-                pattern_learner = PatternLearner(pattern_db)
-                _match_pending  = True
+                if pattern_db is not None:
+                    pattern_learner = PatternLearner(pattern_db)
 
-                def _on_matched(name, score):
-                    window.write_event_value("-PATTERN_MATCH-", (name, score))
-                def _on_saved(name):
-                    window.write_event_value("-PATTERN_SAVED-", name)
-                def _on_protected(label, reason):
-                    window.write_event_value("-PROTECTED-", (label, reason))
+                    def _on_matched(name, score):
+                        window.write_event_value("-PATTERN_MATCH-", (name, score))
+                    def _on_saved(name):
+                        window.write_event_value("-PATTERN_SAVED-", name)
+                    def _on_protected(label, reason):
+                        window.write_event_value("-PROTECTED-", (label, reason))
 
-                pattern_learner.on_pattern_matched  = _on_matched
-                pattern_learner.on_pattern_saved    = _on_saved
-                pattern_learner.on_signal_protected = _on_protected
+                    pattern_learner.on_pattern_matched  = _on_matched
+                    pattern_learner.on_pattern_saved    = _on_saved
+                    pattern_learner.on_signal_protected = _on_protected
+
+                    # BUG-02 fix: initial DB-Lookup im Hintergrund-Thread statt Audio-Callback.
+                    # Wartet bis feed() genug Bloecke gepuffert hat, dann sucht passende Muster.
+                    def _do_initial_match(pl=pattern_learner, af=anc_filter):
+                        time.sleep(2.0)  # feed() braucht ~0.1 s fuer 16 Bloecke; 2 s Puffer
+                        match = pl.try_match_and_load()
+                        if match is not None:
+                            af.set_weights(match["weights"])
+                    threading.Thread(target=_do_initial_match, daemon=True).start()
+                else:
+                    pattern_learner = None
 
                 window["-DOT-"].update(text_color=_GRN)
                 window["-STATUS-"].update("Aktiv", text_color=_TEXT)
                 window["-PATTERN-"].update("— (suche...)")
-                threading.Timer(60.0, _log_tick).start()
+
+                # BUG-05 fix: nur eine Timer-Kette starten, auch bei mehrfachem START
+                if not _log_timer_active:
+                    _log_timer_active = True
+                    threading.Timer(60.0, _log_tick).start()
 
             except Exception as e:
                 sg.popup_error(f"Fehler beim Starten:\n{e}", title="Fehler",
@@ -498,6 +523,8 @@ def main():
         elif event == "STOP":
             # audio_io.stop() blockiert bis zum Fade-out → eigener Thread verhindert GUI-Freeze
             def _do_stop():
+                global _log_timer_active
+                _log_timer_active = False  # BUG-05 fix: Timer-Kette stoppen
                 try:
                     if audio_io:
                         audio_io.stop()

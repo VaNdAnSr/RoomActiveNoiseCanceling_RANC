@@ -1,0 +1,6 @@
+sounddevice>=0.4.6
+numpy>=1.24.0
+scipy>=1.11.0
+matplotlib>=3.7.0
+FreeSimpleGUI>=5.1.0
+padasip>=1.2.0

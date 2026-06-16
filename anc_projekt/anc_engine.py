@@ -26,9 +26,10 @@ class FxLMSFilter:
 
     def __init__(self, filter_length=None, mu=None, sample_rate=None,
                  freq_low=None, freq_high=None):
-        self.N           = filter_length or config.FILTER_LENGTH
-        self.mu          = mu or config.MU
-        self.sample_rate = sample_rate or config.SAMPLE_RATE
+        # BUG-06 fix: use `is not None` so mu=0.0 / filter_length=0 are not silently ignored
+        self.N           = filter_length if filter_length is not None else config.FILTER_LENGTH
+        self.mu          = mu            if mu            is not None else config.MU
+        self.sample_rate = sample_rate   if sample_rate   is not None else config.SAMPLE_RATE
 
         nyq  = self.sample_rate / 2.0
         low  = (freq_low  or config.FREQ_LOW)  / nyq
@@ -154,11 +155,16 @@ class FxLMSFilter:
         self._delay_buf.clear()
         self._delay_buf.extend(combined[len(clipped):].tolist())
 
-        # Dämpfung: Verhältnis Eingangs-RMS zu Anti-Noise-RMS (korrekte Formel).
-        # Zeigt wie gut die Amplitude des Anti-Signals zum Eingangssignal passt.
-        anti_rms = float(np.sqrt(np.mean(anti ** 2))) + 1e-10
-        self.attenuation_db = float(
-            np.clip(20.0 * np.log10((rms + 1e-10) / anti_rms), 0.0, 30.0)
-        )
+        # BUG-04 fix: old formula was rms/anti_rms ≈ 1/gain ≈ 1 → always 0 dB.
+        # Without a separate error mic we can't measure real attenuation.
+        # Proxy: weight energy relative to signal energy reflects filter convergence.
+        # As _gain converges toward 1.0 (its equilibrium), suppression rises.
+        weight_energy = self._gain * self._gain
+        if rms > 1e-8:
+            suppression = min(weight_energy / (rms * rms + 1e-10), 1.0)
+            self.attenuation_db = float(20.0 * np.log10(1.0 + suppression * 99 + 1e-10))
+        else:
+            self.attenuation_db = 0.0
+        self.attenuation_db = float(np.clip(self.attenuation_db, 0.0, 30.0))
 
         return output
