@@ -43,6 +43,7 @@ _current_input_rms: float = 0.0
 _rec_buffer: np.ndarray = None
 _rec_busy: bool = False
 _mic_gain: float = 1.0
+_mic_check_active: bool = False
 
 # ── Design tokens ─────────────────────────────────────────────────────────────
 _BG    = "#0d0d12"
@@ -186,6 +187,14 @@ def make_layout(input_list, output_list):
         [sg.Text("Ausgang", size=(8, 1), font=F, text_color=_DIM, background_color=_BG),
          sg.Combo(output_list, default_value=output_list[0], key="-OUTPUT-",
                   size=(44, 1), readonly=True, font=F)],
+        [sg.Button("Ton-Test", key="-TEST-OUT-", button_color=(_TEXT, _MUTE),
+                   font=FH, border_width=0, size=(9, 1), pad=((8, 4), (2, 2))),
+         sg.Button("Mic-Pegel 5s", key="-TEST-IN-", button_color=(_TEXT, _MUTE),
+                   font=FH, border_width=0, size=(12, 1), pad=((0, 8), (2, 2))),
+         sg.ProgressBar(100, orientation="h", size=(14, 10), key="-MIC-LEVEL-",
+                        bar_color=(_GRN, "#0d0d18"), pad=((0, 4), (2, 2)), visible=False),
+         sg.Text("---", key="-MIC-DB-", size=(9, 1), font=FH,
+                 text_color=_GRN, background_color=_BG, visible=False)],
         [sg.Text("Modus", size=(8, 1), font=F, text_color=_DIM, background_color=_BG),
          sg.Radio("Bass-ANC  20-200 Hz", "MODE", default=True, key="-BASS-",
                   font=F, background_color=_BG),
@@ -197,6 +206,11 @@ def make_layout(input_list, output_list):
                    background_color=_BG),
          sg.Text("1x", key="-GAIN-LABEL-", size=(4, 1), font=FB,
                  text_color=_GRN, background_color=_BG)],
+        [sg.Text("Voreinst.", size=(8, 1), font=F, text_color=_DIM, background_color=_BG),
+         sg.Button("Piezo-Preset", key="-PIEZO-PRESET-", button_color=(_TEXT, _MUTE),
+                   font=FH, border_width=0, size=(13, 1), pad=((0, 6), (0, 2))),
+         sg.Text("Yellow Fall -> Mic-In  |  Gain 8x", font=FH, text_color=_DIM,
+                 background_color=_BG, pad=((0, 0), (0, 2)))],
 
         [sg.HorizontalSeparator(color=_BORD, pad=((0, 0), (8, 6)))],
 
@@ -394,7 +408,7 @@ def _redraw_graph(window):
 def main():
     global audio_io, anc_filter, visualizer, pattern_db, pattern_learner
     global _trittschall_count, _log_timer_active, _db_history, _rms_history
-    global _rec_buffer, _rec_busy, _mic_gain
+    global _rec_buffer, _rec_busy, _mic_gain, _mic_check_active
 
     def _append_log(window, msg):
         ts = datetime.now().strftime("%H:%M:%S")
@@ -616,6 +630,21 @@ def main():
             _mic_gain = float(values["-MIC-GAIN-"])
             window["-GAIN-LABEL-"].update(f"{_mic_gain:.0f}x")
 
+        # -- PIEZO-PRESET
+        elif event == "-PIEZO-PRESET-":
+            _mic_gain = 8.0
+            window["-MIC-GAIN-"].update(value=8)
+            window["-GAIN-LABEL-"].update("8x")
+            sg.popup(
+                "Piezo-Voreinstellung aktiv.\n\n"
+                "Mic-Gain auf 8x gesetzt.\n\n"
+                "Wichtig: Kalibrierung neu starten!\n"
+                "Der Sekundaerpfad hat sich mit dem neuen\n"
+                "Lautsprecher (Orizan AUX) geaendert.",
+                title="Piezo-Preset",
+                background_color=_SURF, text_color=_TEXT
+            )
+
         # ── AUFNEHMEN ─────────────────────────────────────────────────────────
         elif event == "-REC-":
             if _rec_busy:
@@ -694,7 +723,87 @@ def main():
             sg.popup_error(f"Wiedergabe fehlgeschlagen:\n{values[event]}", title="Fehler",
                            background_color=_SURF, text_color=_TEXT)
 
-        # ── SPEKTRUM ──────────────────────────────────────────────────────────
+        # ── TEST-OUT ─────────────────────────────────────────────────────────────
+        elif event == "-TEST-OUT-":
+            out_idx = device_index_from_selection(values["-OUTPUT-"])
+            if out_idx is None:
+                sg.popup_error("Bitte zuerst Ausgabegeraet auswaehlen.", title="Fehler",
+                               background_color=_SURF, text_color=_TEXT)
+                continue
+            def _do_tone(idx=out_idx):
+                try:
+                    sr = config.SAMPLE_RATE
+                    t  = np.linspace(0, 1.0, sr, endpoint=False)
+                    sine = (0.25 * np.sin(2 * np.pi * 440 * t)).astype(np.float32)
+                    sd.play(sine, samplerate=sr, device=idx)
+                    sd.wait()
+                    window.write_event_value("-TONE-DONE-", None)
+                except Exception as ex:
+                    window.write_event_value("-TEST-ERR-", str(ex))
+            threading.Thread(target=_do_tone, daemon=True).start()
+            window["-STATUS-"].update("Testton 440 Hz...", text_color=_DIM)
+
+        elif event == "-TONE-DONE-":
+            window["-STATUS-"].update("Testton abgespielt", text_color=_DIM)
+
+        elif event == "-TEST-ERR-":
+            sg.popup_error(f"Test fehlgeschlagen:\n{values[event]}", title="Fehler",
+                           background_color=_SURF, text_color=_TEXT)
+
+        # ── TEST-IN ──────────────────────────────────────────────────────────────
+        elif event == "-TEST-IN-":
+            if _mic_check_active:
+                continue
+            in_idx = device_index_from_selection(values["-INPUT-"])
+            if in_idx is None:
+                sg.popup_error("Bitte zuerst Eingabegeraet auswaehlen.", title="Fehler",
+                               background_color=_SURF, text_color=_TEXT)
+                continue
+            if audio_io and audio_io.is_running():
+                sg.popup_error("ANC stoppen vor Mic-Test.", title="Fehler",
+                               background_color=_SURF, text_color=_TEXT)
+                continue
+            _mic_check_active = True
+            window["-MIC-LEVEL-"].update(visible=True, current_count=0)
+            window["-MIC-DB-"].update(visible=True, value="---")
+            window["-TEST-IN-"].update(disabled=True)
+            window["-STATUS-"].update("Mic-Pegel 5s...", text_color=_DIM)
+
+            def _mic_monitor(idx=in_idx):
+                global _mic_check_active
+                try:
+                    chunk = int(config.SAMPLE_RATE * 0.1)
+                    end_t = time.time() + 5.0
+                    with sd.InputStream(device=idx, channels=1,
+                                        samplerate=config.SAMPLE_RATE,
+                                        dtype="float32", blocksize=chunk) as stream:
+                        while time.time() < end_t and _mic_check_active:
+                            data, _ = stream.read(chunk)
+                            rms  = float(np.sqrt(np.mean(data ** 2)))
+                            dbfs = 20.0 * np.log10(max(rms, 1e-10))
+                            pct  = max(0, min(100, int((dbfs + 60) * 100 / 60)))
+                            window.write_event_value("-MIC-TICK-", (pct, dbfs))
+                except Exception as ex:
+                    window.write_event_value("-TEST-ERR-", str(ex))
+                finally:
+                    _mic_check_active = False
+                    window.write_event_value("-MIC-DONE-", None)
+
+            threading.Thread(target=_mic_monitor, daemon=True).start()
+
+        elif event == "-MIC-TICK-":
+            pct, dbfs = values[event]
+            window["-MIC-LEVEL-"].update(current_count=pct)
+            window["-MIC-DB-"].update(value=f"{dbfs:.1f} dB")
+
+        elif event == "-MIC-DONE-":
+            _mic_check_active = False
+            window["-MIC-LEVEL-"].update(visible=False, current_count=0)
+            window["-MIC-DB-"].update(visible=False, value="---")
+            window["-TEST-IN-"].update(disabled=False)
+            window["-STATUS-"].update("Mic-Test beendet", text_color=_DIM)
+
+                # ── SPEKTRUM ──────────────────────────────────────────────────────────
         elif event == "Spektrum-Fenster oeffnen":
             if visualizer is None:
                 visualizer = Visualizer()
