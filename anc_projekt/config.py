@@ -18,6 +18,7 @@ SECONDARY_PATH_DELAY = 8
 _DIR             = os.path.dirname(os.path.abspath(__file__))
 LOG_FILE         = os.path.join(_DIR, "anc_log.csv")
 CALIBRATION_FILE = os.path.join(_DIR, "calibration.json")
+SETTINGS_FILE    = os.path.join(_DIR, "settings.json")
 
 # ── Noise-Klassifikator Schwellwerte ──────────────────────────────────
 # Nur Geraeusche die ALLE Bedingungen erfuellen werden in die DB aufgenommen.

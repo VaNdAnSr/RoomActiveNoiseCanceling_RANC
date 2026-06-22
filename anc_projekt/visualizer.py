@@ -46,6 +46,14 @@ class Visualizer:
         for spine in ax.spines.values():
             spine.set_edgecolor("#444")
 
+        # ANC-Arbeitsbereich 20-200 Hz hervorheben
+        ax.axvspan(config.FREQ_LOW, config.FREQ_HIGH,
+                   alpha=0.08, color="#00e872", zorder=0)
+        ax.axvline(config.FREQ_LOW,  color="#00e872", lw=0.8, alpha=0.5, ls="--")
+        ax.axvline(config.FREQ_HIGH, color="#00e872", lw=0.8, alpha=0.5, ls="--")
+        ax.text(config.FREQ_LOW + 3, -3, f"ANC ({config.FREQ_LOW}–{config.FREQ_HIGH} Hz)",
+                color="#00e872", fontsize=7, alpha=0.7, va="top")
+
         freqs = np.fft.rfftfreq(config.BLOCK_SIZE, d=1.0 / config.SAMPLE_RATE)
         mask = freqs <= 500
         f_plot = freqs[mask]

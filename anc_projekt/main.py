@@ -2,6 +2,7 @@ import sys
 import threading
 import collections
 import csv
+import json
 import os
 import time
 from datetime import datetime
@@ -80,6 +81,34 @@ def _setup_theme():
         "PROGRESS_DEPTH": 0,
     })
     sg.theme("RANC")
+
+
+# ── Settings helpers ──────────────────────────────────────────────────────────
+def load_settings():
+    try:
+        with open(config.SETTINGS_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {}
+
+
+def save_settings(data):
+    try:
+        with open(config.SETTINGS_FILE, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+    except Exception:
+        pass
+
+
+def find_combo_entry(entries, device_index):
+    """Gibt den Combo-Eintrag zurück, dessen Index mit device_index übereinstimmt."""
+    if device_index is None:
+        return entries[0] if entries else None
+    prefix = f"{device_index}:"
+    for e in entries:
+        if e.startswith(prefix):
+            return e
+    return entries[0] if entries else None
 
 
 # ── Device helpers ────────────────────────────────────────────────────────────
@@ -165,11 +194,16 @@ def _sec(title):
                     background_color=_BG, pad=((4, 0), (10, 1)))]
 
 
-def make_layout(input_list, output_list):
+def make_layout(input_list, output_list,
+                default_input=None, default_output=None,
+                default_gain=1, default_wide=False):
     F  = ("Segoe UI", 9)
     FB = ("Segoe UI", 9, "bold")
     FH = ("Segoe UI", 8)
     FL = ("Segoe UI", 12, "bold")
+
+    _def_in  = default_input  or (input_list[0]  if input_list  else "")
+    _def_out = default_output or (output_list[0] if output_list else "")
 
     return [
         # ── Header ───────────────────────────────────────────────────────────
@@ -182,10 +216,10 @@ def make_layout(input_list, output_list):
         # ── Audio devices ─────────────────────────────────────────────────────
         _sec("AUDIOGERAETE"),
         [sg.Text("Eingang", size=(8, 1), font=F, text_color=_DIM, background_color=_BG),
-         sg.Combo(input_list, default_value=input_list[0], key="-INPUT-",
+         sg.Combo(input_list, default_value=_def_in, key="-INPUT-",
                   size=(44, 1), readonly=True, font=F)],
         [sg.Text("Ausgang", size=(8, 1), font=F, text_color=_DIM, background_color=_BG),
-         sg.Combo(output_list, default_value=output_list[0], key="-OUTPUT-",
+         sg.Combo(output_list, default_value=_def_out, key="-OUTPUT-",
                   size=(44, 1), readonly=True, font=F)],
         [sg.Button("Ton-Test", key="-TEST-OUT-", button_color=(_TEXT, _MUTE),
                    font=FH, border_width=0, size=(9, 1), pad=((8, 4), (2, 2))),
@@ -196,15 +230,15 @@ def make_layout(input_list, output_list):
          sg.Text("---", key="-MIC-DB-", size=(9, 1), font=FH,
                  text_color=_GRN, background_color=_BG, visible=False)],
         [sg.Text("Modus", size=(8, 1), font=F, text_color=_DIM, background_color=_BG),
-         sg.Radio("Bass-ANC  20-200 Hz", "MODE", default=True, key="-BASS-",
+         sg.Radio("Bass-ANC  20-200 Hz", "MODE", default=not default_wide, key="-BASS-",
                   font=F, background_color=_BG),
-         sg.Radio("Breitband  20-800 Hz", "MODE", key="-WIDE-",
+         sg.Radio("Breitband  20-800 Hz", "MODE", default=default_wide, key="-WIDE-",
                   font=F, background_color=_BG)],
         [sg.Text("Mic-Gain", size=(8, 1), font=F, text_color=_DIM, background_color=_BG),
-         sg.Slider(range=(1, 20), default_value=1, orientation="h", key="-MIC-GAIN-",
+         sg.Slider(range=(1, 20), default_value=default_gain, orientation="h", key="-MIC-GAIN-",
                    size=(30, 14), enable_events=True, font=FH,
                    background_color=_BG),
-         sg.Text("1x", key="-GAIN-LABEL-", size=(4, 1), font=FB,
+         sg.Text(f"{default_gain}x", key="-GAIN-LABEL-", size=(4, 1), font=FB,
                  text_color=_GRN, background_color=_BG)],
         [sg.Text("Voreinst.", size=(8, 1), font=F, text_color=_DIM, background_color=_BG),
          sg.Button("Piezo-Preset", key="-PIEZO-PRESET-", button_color=(_TEXT, _MUTE),
@@ -417,9 +451,20 @@ def main():
     _setup_theme()
     input_list  = build_input_list()
     output_list = build_output_list()
+
+    # ── Settings laden ─────────────────────────────────────────────────────────
+    _settings      = load_settings()
+    _def_in        = find_combo_entry(input_list,  _settings.get("input_device_index"))
+    _def_out       = find_combo_entry(output_list, _settings.get("output_device_index"))
+    _saved_gain    = int(_settings.get("mic_gain", 1))
+    _saved_wide    = bool(_settings.get("mode_wide", False))
+    _mic_gain      = float(_saved_gain)
+
     window = sg.Window(
         "RANC  —  Aktive Geraeuschdaempfung",
-        make_layout(input_list, output_list),
+        make_layout(input_list, output_list,
+                    default_input=_def_in, default_output=_def_out,
+                    default_gain=_saved_gain, default_wide=_saved_wide),
         finalize=True, resizable=False, background_color=_BG,
     )
 
@@ -466,6 +511,16 @@ def main():
         event, values = window.read(timeout=500)
 
         if event in (sg.WIN_CLOSED, None):
+            # Settings beim Schließen speichern (values enthält letzte Widget-Zustände)
+            if isinstance(values, dict):
+                save_settings({
+                    "input_device_index":  device_index_from_selection(
+                                               values.get("-INPUT-", "")),
+                    "output_device_index": device_index_from_selection(
+                                               values.get("-OUTPUT-", "")),
+                    "mic_gain":            int(_mic_gain),
+                    "mode_wide":           bool(values.get("-WIDE-", False)),
+                })
             break
 
         # ── START ─────────────────────────────────────────────────────────────
@@ -476,12 +531,15 @@ def main():
                 freq_high = 800 if values["-WIDE-"] else config.FREQ_HIGH
 
                 cal = load_calibration()
-                fl  = cal["filter_length"] if cal else config.FILTER_LENGTH
-                mu  = cal["mu"]            if cal else config.MU
+                fl  = cal["filter_length"]                              if cal else config.FILTER_LENGTH
+                mu  = cal["mu"]                                         if cal else config.MU
+                spd = cal.get("secondary_path_delay",
+                              config.SECONDARY_PATH_DELAY)              if cal else config.SECONDARY_PATH_DELAY
 
                 anc_filter = FxLMSFilter(
                     filter_length=fl, mu=mu,
                     freq_low=config.FREQ_LOW, freq_high=freq_high,
+                    secondary_path_delay=spd,
                 )
                 anc_filter.start()
                 _trittschall_count = 0
@@ -803,7 +861,7 @@ def main():
             window["-TEST-IN-"].update(disabled=False)
             window["-STATUS-"].update("Mic-Test beendet", text_color=_DIM)
 
-                # ── SPEKTRUM ──────────────────────────────────────────────────────────
+        # ── SPEKTRUM ──────────────────────────────────────────────────────────
         elif event == "Spektrum-Fenster oeffnen":
             if visualizer is None:
                 visualizer = Visualizer()

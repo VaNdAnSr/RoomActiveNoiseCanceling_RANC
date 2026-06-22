@@ -103,6 +103,17 @@ def run_calibration(device_index, status_callback=None, output_device=None):
     idx_90 = int(np.searchsorted(energy, 0.9 * energy[-1]))
     suggested_length = int(max(32, min(512, 2 ** int(np.ceil(np.log2(idx_90 + 2))))))
 
+    # ── Sekundärpfad-Delay (Lautsprecher → Mikrofon) ────────────────────────
+    # Kreuzkorrelation-Peak in den ersten 500 ms = akustische Laufzeit
+    search_max = min(int(sr * 0.5), len(corr))
+    if search_max > 1:
+        delay_idx = int(np.argmax(np.abs(corr[:search_max])))
+        secondary_path_delay = max(1, min(delay_idx, 2000))
+    else:
+        secondary_path_delay = config.SECONDARY_PATH_DELAY
+    _log(f"Sekundaerpfad-Delay: {secondary_path_delay} Samples "
+         f"({secondary_path_delay / sr * 1000:.1f} ms)")
+
     rms_sw = float(np.sqrt(np.mean(sweep ** 2)))
     room_gain = round(max(0.1, min(10.0, rms_rec / (rms_sw + 1e-9))), 3)
     suggested_mu = round(float(np.clip(0.01 / (room_gain + 0.1), 0.001, 0.05)), 5)
@@ -115,6 +126,7 @@ def run_calibration(device_index, status_callback=None, output_device=None):
         "noise_floor_dbfs": round(noise_dbfs, 1),
         "snr_db": snr_db,
         "quality_ok": quality_ok,
+        "secondary_path_delay": secondary_path_delay,
         "measured_at": datetime.now().isoformat(timespec="seconds"),
     }
 

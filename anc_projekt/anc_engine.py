@@ -25,7 +25,7 @@ class FxLMSFilter:
     """
 
     def __init__(self, filter_length=None, mu=None, sample_rate=None,
-                 freq_low=None, freq_high=None):
+                 freq_low=None, freq_high=None, secondary_path_delay=None):
         # BUG-06 fix: use `is not None` so mu=0.0 / filter_length=0 are not silently ignored
         self.N           = filter_length if filter_length is not None else config.FILTER_LENGTH
         self.mu          = mu            if mu            is not None else config.MU
@@ -51,7 +51,10 @@ class FxLMSFilter:
         # 150 ms Haltezeit nach Transient
         self._HOLD_N = max(1, int(0.15 * self.sample_rate / config.BLOCK_SIZE))
         # Delay-Buffer: modelliert Laufzeitverzögerung des Sekundärpfads (Lautsprecher → Mikrofon)
-        _delay = max(1, config.SECONDARY_PATH_DELAY)
+        # secondary_path_delay-Parameter überschreibt config-Konstante (z.B. aus Kalibrierung)
+        _delay = max(1, secondary_path_delay if secondary_path_delay is not None
+                                             else config.SECONDARY_PATH_DELAY)
+        self._secondary_path_delay = _delay
         self._delay_buf = collections.deque([0.0] * _delay, maxlen=_delay)
 
     # ── Lifecycle ──────────────────────────────────────────────────────────────
@@ -72,8 +75,8 @@ class FxLMSFilter:
         self._rms_fast         = 0.0
         self._out_gain         = 1.0
         self._hold_blocks      = 0
-        # Delay-Buffer zurücksetzen
-        _delay = max(1, config.SECONDARY_PATH_DELAY)
+        # Delay-Buffer zurücksetzen (gespeicherten Wert verwenden, nicht config-Konstante)
+        _delay = self._secondary_path_delay
         self._delay_buf = collections.deque([0.0] * _delay, maxlen=_delay)
 
     # ── Status ─────────────────────────────────────────────────────────────────
