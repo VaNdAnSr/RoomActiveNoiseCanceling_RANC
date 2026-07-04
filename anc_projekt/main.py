@@ -283,9 +283,9 @@ def make_layout(input_list, output_list,
                   background_color="#08080f", key="-GRAPH-VOL-",
                   pad=((4, 0), (2, 8)))],
 
-        [sg.Text("DAEMPFUNG", font=("Segoe UI", 7, "bold"), text_color=_DIM,
+        [sg.Text("KONVERGENZ", font=("Segoe UI", 7, "bold"), text_color=_DIM,
                  background_color=_BG, pad=((4, 8), (0, 0))),
-         sg.Text("-- dB", key="-ATT-", font=FL, text_color=_GRN,
+         sg.Text("-- %", key="-ATT-", font=FL, text_color=_GRN,
                  background_color=_BG),
          sg.Text("", key="-ATT-PHASE-", text_color=_DIM, font=FH,
                  background_color=_BG, pad=((10, 0), (0, 0)))],
@@ -417,11 +417,11 @@ def _redraw_graph(window):
     g = window["-GRAPH-"]
     g.erase()
     g.draw_line((0, _GAY0), (0, _GAY1), color=_AXIS)
-    for y, lbl in [(0, "0"), (10, "10"), (20, "20"), (30, "30")]:
+    for y, lbl in [(0, "0"), (10, "33"), (20, "67"), (30, "100")]:
         g.draw_line((-1.2, y), (0, y), color=_TICK)
         g.draw_text(lbl, (-1.5, y), color=_DIM, font=("Segoe UI", 6),
                     text_location=sg.TEXT_LOCATION_RIGHT)
-    g.draw_text("dB", (-1.5, 31), color=_TICK, font=("Segoe UI", 6),
+    g.draw_text("%", (-1.5, 31), color=_TICK, font=("Segoe UI", 6),
                 text_location=sg.TEXT_LOCATION_RIGHT)
     g.draw_line((0,  0), (59,  0), color=_GRID)
     g.draw_line((0,  8), (59,  8), color=_GATE)
@@ -912,7 +912,7 @@ def main():
             if anc_filter and audio_io and audio_io.is_running():
                 s   = anc_filter.get_status()
                 att = s["attenuation_db"]
-                window["-ATT-"].update(f"{att:.1f} dB")
+                window["-ATT-"].update(f"{att / 30 * 100:.0f} %")
                 window["-ATT-BAR-"].update(current_count=int(min(att, 30)))
                 window["-ATT-PHASE-"].update(
                     "(Lernphase...)" if anc_filter.is_learning() else "")
