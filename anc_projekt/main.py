@@ -38,6 +38,7 @@ _trittschall_count = 0
 _prev_rms = 0.0
 # BUG-05 fix: flag to prevent timer-chain multiplication on repeated START
 _log_timer_active = False
+_meter_timer_active = True
 _db_history: collections.deque = collections.deque(maxlen=60)
 _rms_history: collections.deque = collections.deque(maxlen=60)
 _current_input_rms: float = 0.0
@@ -441,7 +442,7 @@ def _redraw_graph(window):
 # ── Main ──────────────────────────────────────────────────────────────────────
 def main():
     global audio_io, anc_filter, visualizer, pattern_db, pattern_learner
-    global _trittschall_count, _log_timer_active, _db_history, _rms_history
+    global _trittschall_count, _log_timer_active, _meter_timer_active, _db_history, _rms_history
     global _rec_buffer, _rec_busy, _mic_gain, _mic_check_active
 
     def _append_log(window, msg):
@@ -490,6 +491,8 @@ def main():
             text_color=_DIM)
 
     def _meter_tick():
+        if not _meter_timer_active:
+            return
         window.write_event_value("-METER-", None)
         t = threading.Timer(0.5, _meter_tick)
         t.daemon = True
@@ -525,6 +528,12 @@ def main():
 
         # ── START ─────────────────────────────────────────────────────────────
         elif event == "START":
+            if audio_io and audio_io.is_running():
+                sg.popup_error(
+                    "ANC läuft bereits.\nBitte zuerst STOP drücken.",
+                    title="Fehler", background_color=_SURF, text_color=_TEXT,
+                )
+                continue
             try:
                 in_idx  = device_index_from_selection(values["-INPUT-"])
                 out_idx = device_index_from_selection(values["-OUTPUT-"])
@@ -869,6 +878,13 @@ def main():
 
         # ── MUSTER VERWALTEN ──────────────────────────────────────────────────
         elif event == "Muster verwalten":
+            if pattern_db is None:
+                sg.popup_error(
+                    "Muster-Datenbank ist nicht verfügbar.\n"
+                    "Die DB konnte beim Start nicht geöffnet werden.",
+                    title="Fehler", background_color=_SURF, text_color=_TEXT,
+                )
+                continue
             show_pattern_manager(pattern_db, window)
 
         # ── PATTERN CALLBACKS ─────────────────────────────────────────────────
@@ -921,6 +937,8 @@ def main():
                                                        text_color=_DIM)
 
     # ── Cleanup ───────────────────────────────────────────────────────────────
+    _meter_timer_active = False
+    _log_timer_active = False
     try:
         if audio_io and audio_io.is_running():
             audio_io.stop()

@@ -57,9 +57,14 @@ class PatternLearner:
             snapshot, weights, attenuation_db = self._fp_queue.get()
             try:
                 fp = extract_fingerprint(snapshot)
-                # BUG-09 fix: _check_convergence returns callback info; fire AFTER lock release
+                # BUG-10 fix: classify() AUSSERHALB des Locks, damit feed() im
+                # Audio-Callback nicht auf den Lock warten muss (FFT-Latenz).
+                label, conf, reason = nc.classify(snapshot)
+                # BUG-09 fix: _check_convergence gibt Callback-Info zurück;
+                # Callbacks werden NACH Lock-Freigabe ausgelöst.
                 with self._lock:
-                    cb = self._check_convergence(fp, weights, attenuation_db)
+                    cb = self._check_convergence(fp, weights, attenuation_db,
+                                                  label, conf, reason)
                 if cb:
                     cb_type, cb_args = cb
                     if cb_type == "protected" and self.on_signal_protected:
@@ -122,11 +127,14 @@ class PatternLearner:
         with self._lock:
             return self._last_label, self._last_confidence, self._last_reason
 
-    def _check_convergence(self, fingerprint, weights, attenuation_db):
+    def _check_convergence(self, fingerprint, weights, attenuation_db,
+                           label, conf, reason):
         """
         Muss unter self._lock aufgerufen werden.
         BUG-09 fix: feuert KEINE Callbacks direkt — gibt stattdessen
         (typ, args) zurück; Aufrufer feuert den Callback NACH Lock-Freigabe.
+        BUG-10 fix: label/conf/reason werden vom Aufrufer (_fp_worker) AUSSERHALB
+        des Locks vorberechnet — classify() läuft nicht mehr unter Lock.
         """
         if attenuation_db < CONVERGENCE_ATT_DB:
             self._stable_since = None
@@ -139,7 +147,6 @@ class PatternLearner:
             return None
         self._stable_since = now
 
-        label, conf, reason = nc.classify(list(self._audio_buf))
         self._last_label, self._last_confidence, self._last_reason = label, conf, reason
 
         if label != nc.NUISANCE:
