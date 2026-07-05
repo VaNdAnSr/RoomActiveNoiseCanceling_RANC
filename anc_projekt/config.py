@@ -18,6 +18,12 @@ GATE_THRESHOLD_DBFS = -55
 FADE_MS = 50
 SECONDARY_PATH_DELAY = 8
 
+# Divergenz-Erkennung (Larsen-/Rueckkopplungsschutz):
+# Wenn der gleitende RMS des Anti-Signals (EMA ~0.5 s) diesen Faktor mal
+# dem gleitenden RMS des Eingangssignals ueberschreitet, gilt der Filter
+# als divergiert → Gewichte werden automatisch zurueckgesetzt.
+DIVERGENCE_RATIO = 2.0
+
 # Pfade relativ zur Quelldatei – funktioniert unabhängig vom Arbeitsverzeichnis
 _DIR             = os.path.dirname(os.path.abspath(__file__))
 LOG_FILE         = os.path.join(_DIR, "anc_log.csv")

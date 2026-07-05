@@ -64,6 +64,19 @@ class FxLMSFilter:
         self._secondary_path_delay = _delay
         self._delay_buf = collections.deque([0.0] * _delay, maxlen=_delay)
 
+        # ── Divergenz-Erkennung (Larsen-/Rueckkopplungsschutz) ──────────────
+        # EMA-Fenster ~0.5 s: bei 44100 Hz / 256 Samples ≈ 172 Bloecke/s → α ≈ 0.02
+        self._DIV_ALPHA          = 0.02
+        self._rms_in_ema         = 0.0   # gleitender RMS des Eingangssignals
+        self._rms_anti_ema       = 0.0   # gleitender RMS des Anti-Signals
+        self._clip_frac_ema      = 0.0   # Anteil geclippter Samples (EMA)
+        self._DIV_CLIP_FRAC      = 0.25  # >25 % Clipping ueber ~0.5 s = Larsen
+        # Flag fuer die GUI (main.py liest und setzt es zurueck).
+        # Einfaches bool-Attribut — GIL reicht, kein Lock noetig.
+        self.divergence_detected = False
+        # ~200 ms Stummschaltung nach Divergenz-Reset (via _out_gain-Envelope)
+        self._DIV_MUTE_N = max(1, int(0.2 * self.sample_rate / config.BLOCK_SIZE))
+
     # ── Lifecycle ──────────────────────────────────────────────────────────────
 
     def start(self):
@@ -85,6 +98,29 @@ class FxLMSFilter:
         # Delay-Buffer zurücksetzen (gespeicherten Wert verwenden, nicht config-Konstante)
         _delay = self._secondary_path_delay
         self._delay_buf = collections.deque([0.0] * _delay, maxlen=_delay)
+        # Divergenz-Zustand zuruecksetzen (reset() laeuft nur bei start())
+        self._rms_in_ema         = 0.0
+        self._rms_anti_ema       = 0.0
+        self._clip_frac_ema      = 0.0
+        self.divergence_detected = False
+
+    def reset_weights(self):
+        """
+        Setzt Filtergewichte, Delay-Buffer und Bandpass-Zustand zurueck —
+        wird bei erkannter Divergenz (Rueckkopplung) automatisch aufgerufen,
+        kann aber auch extern (z.B. aus main.py) getriggert werden.
+        Der Ausgang wird ~200 ms stummgeschaltet und blendet dann sanft ein.
+        """
+        self._gain = 0.0                       # Gewicht auf Null
+        self._delay_buf.clear()                # Delay-Buffer leeren ...
+        self._delay_buf.extend([0.0] * self._secondary_path_delay)  # ... und mit Stille fuellen
+        self.zi = signal.sosfilt_zi(self.sos)  # Bandpass-Zustand neutralisieren
+        self._rms_anti_ema  = 0.0
+        self._clip_frac_ema = 0.0
+        self.attenuation_db = 0.0
+        # ~200 ms Mute, danach linearer Fade-in ueber die _out_gain-Envelope
+        self._out_gain    = 0.0
+        self._hold_blocks = self._DIV_MUTE_N
 
     # ── Status ─────────────────────────────────────────────────────────────────
 
@@ -131,8 +167,12 @@ class FxLMSFilter:
         # Gesamtenergie — gegen die Full-Scale-Schwelle (-40 dBFS) verglichen war
         # das Gate praktisch immer geschlossen → Warmup endete nie → Konvergenz 0 %.
         if rms_in < self.gate_threshold:
-            self._rms_smooth *= 0.97
-            self._rms_fast   *= 0.97
+            self._rms_smooth   *= 0.97
+            self._rms_fast     *= 0.97
+            # Divergenz-Tracker abklingen lassen (kein Output → keine Rueckkopplung)
+            self._rms_in_ema    *= 0.97
+            self._rms_anti_ema  *= 0.97
+            self._clip_frac_ema *= 0.97
             # Sanfter Decay (0.995/Block ≈ Halbwertszeit ~0.8 s statt ~0.08 s):
             # bei intermittierendem Signal (Trittschall!) fiel die Anzeige
             # sonst zwischen zwei Ereignissen sofort auf 0 % zurueck.
@@ -159,6 +199,29 @@ class FxLMSFilter:
             self._out_gain = min(1.0, self._out_gain + 1.0 / self._HOLD_N)
 
         anti = -x_f * self._gain * self._out_gain
+
+        # ── Divergenz-Erkennung (Larsen-Effekt: Mikrofon zu nah am Lautsprecher) ──
+        # Gleitender RMS (EMA ~0.5 s) von Eingang und Anti-Signal. Waechst das
+        # Anti-Signal auf mehr als DIVERGENCE_RATIO × Eingang, koppelt der Loop
+        # zurueck → Gewichte sofort nullen, Buffer leeren, Output kurz muten.
+        rms_anti = float(np.sqrt(np.mean(anti ** 2)))
+        a = self._DIV_ALPHA
+        self._rms_in_ema   = (1.0 - a) * self._rms_in_ema   + a * rms_in
+        self._rms_anti_ema = (1.0 - a) * self._rms_anti_ema + a * rms_anti
+        # Sekundaer-Kriterium: anhaltendes Clipping des Anti-Signals.
+        # Da gain auf 2.0 geclippt ist und rms(x_f) <= rms(x), kann das reine
+        # Ratio-Kriterium bei diesem Phaseninverter kaum ansprechen — eine
+        # echte Rueckkopplung treibt den Ausgang aber dauerhaft in die
+        # ±0.9-Begrenzung. >25 % geclippte Samples ueber ~0.5 s = Larsen.
+        clip_frac = float(np.mean(np.abs(anti) >= 0.9))
+        self._clip_frac_ema = (1.0 - a) * self._clip_frac_ema + a * clip_frac
+        ratio_div = (self._rms_in_ema > 1e-6 and
+                     self._rms_anti_ema > self._rms_in_ema * config.DIVERGENCE_RATIO)
+        clip_div  = self._clip_frac_ema > self._DIV_CLIP_FRAC
+        if ratio_div or clip_div:
+            self.reset_weights()
+            self.divergence_detected = True   # main.py zeigt Warnung und setzt zurueck
+            return np.zeros(len(x_block), dtype=np.float32)
 
         # Sehr langsame Gain-Adaption (korrigiert Raumakustik-Amplitude)
         self._gain += self.mu * 0.05 * (1.0 - self._gain)

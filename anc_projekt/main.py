@@ -927,6 +927,17 @@ def main():
 
         # ── METER TICK ────────────────────────────────────────────────────────
         elif event == "-METER-":
+            # Divergenz-Check: Engine hat Rueckkopplung erkannt und sich selbst
+            # zurueckgesetzt (inkl. ~200 ms Output-Mute). Hier nur Anzeige —
+            # non-blocking, kein Popup.
+            if anc_filter is not None and anc_filter.divergence_detected:
+                anc_filter.divergence_detected = False
+                window["-STATUS-"].update(
+                    "⚠ Rückkopplung erkannt — Filter zurückgesetzt",
+                    text_color="#ff9900")
+                _append_log(window,
+                            "Rueckkopplung (Divergenz) erkannt — "
+                            "Filter automatisch zurueckgesetzt")
             if anc_filter and audio_io and audio_io.is_running():
                 s   = anc_filter.get_status()
                 att = s["attenuation_db"]
