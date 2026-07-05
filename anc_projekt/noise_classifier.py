@@ -55,10 +55,31 @@ def classify(audio_blocks, sample_rate=None):
 
     # ── Zeitliche RMS-Varianz (Sprach-Rhythmus ~2-8 Hz) ─────────────
     block_rms = np.array([float(np.sqrt(np.mean(b ** 2))) + 1e-10 for b in audio_blocks])
-    rms_cv    = float(np.std(block_rms) / np.mean(block_rms))
 
-    # Modulations-Rate: Anzahl Energie-Richtungswechsel pro Sekunde
-    sign_changes = int(np.sum(np.diff(np.sign(np.diff(block_rms))) != 0))
+    # Crest-Faktor auf UNGEGLAETTETEM Block-RMS (Impuls-Schaerfe):
+    # perkussive Impulse (Klopfen, Trittschall) erkennen
+    peak  = float(np.max(block_rms))
+    mean  = float(np.mean(block_rms))
+    crest = peak / mean
+
+    # Huellkurve ueber ~50 ms glaetten: ein 256-Sample-Block (5.8 ms) ist
+    # KUERZER als eine Bass-Periode (60 Hz = 16.7 ms) — das Block-RMS
+    # oszilliert deshalb innerhalb jeder Schwingung. Ungeglaettet zaehlte
+    # das als riesige Modulations-Rate → stationaerer Maschinenbass
+    # landete faelschlich bei MUSIC statt NUISANCE.
+    smooth_n = max(1, int(round(0.05 * sr / config.BLOCK_SIZE)))
+    if smooth_n > 1 and len(block_rms) >= smooth_n:
+        env = np.convolve(block_rms, np.ones(smooth_n) / smooth_n, mode="valid")
+    else:
+        env = block_rms
+    rms_cv = float(np.std(env) / np.mean(env))
+
+    # Modulations-Rate: nur SIGNIFIKANTE Energie-Richtungswechsel
+    # (>10 % des Mittels) pro Sekunde — numerisches Zittern zaehlt nicht.
+    d   = np.diff(env)
+    sig = np.abs(d) > 0.1 * float(np.mean(env))
+    dirs = np.sign(d[sig])
+    sign_changes = int(np.sum(np.diff(dirs) != 0)) if len(dirs) > 1 else 0
     blocks_per_sec = sr / config.BLOCK_SIZE
     mod_rate = sign_changes / max(len(audio_blocks) / blocks_per_sec, 0.1)
 
@@ -78,31 +99,38 @@ def classify(audio_blocks, sample_rate=None):
         return SPEECH, float(speech_ratio), \
             f"Sprach-Energie {speech_ratio:.0%} > Schwelle {config.CLASSIFIER_MAX_SPEECH_RATIO:.0%}"
 
-    # 2. Rhythmische Energieschwankung = Sprach-Rhythmus
+    # 2. Perkussiver Impuls (Tischklopfen, Trittschall) — MUSS vor den
+    #    Rhythmus-/Modulations-Regeln stehen: Klopfen erzeugt hohe
+    #    RMS-Varianz und Modulations-Rate und landete sonst faelschlich
+    #    bei SPEECH (Regel 3) oder MUSIC (Regel 5). Sprach-Guard via
+    #    speech_ratio; bass-dominante Impulse sind genau das Zielsignal
+    #    des ANC (Trittschall) → NUISANCE, sonst TRANSIENT.
+    if crest > 3.0 and speech_ratio < 0.15:
+        if bass_ratio >= 0.5:
+            return NUISANCE, round(min(crest / 6.0, 1.0), 3), \
+                f"Bass-Impuls (Peak {crest:.1f}x Mittel, Bass {bass_ratio:.0%}) — Klopfen/Trittschall"
+        return TRANSIENT, 0.6, \
+            f"Impuls: Peak {crest:.1f}x Mittel, Bass nur {bass_ratio:.0%}"
+
+    # 3. Rhythmische Energieschwankung = Sprach-Rhythmus
     if rms_cv > config.CLASSIFIER_MAX_RMS_VARIANCE:
         return SPEECH, float(rms_cv), \
             f"RMS-Varianz {rms_cv:.2f} > {config.CLASSIFIER_MAX_RMS_VARIANCE:.2f} (Sprache?)"
 
-    # 3. Variables Sprach-Band mit nennenswerter Energie
+    # 4. Variables Sprach-Band mit nennenswerter Energie
     if speech_var > 0.8 and speech_ratio > 0.15:
         return SPEECH, float(speech_var), \
             f"Sprach-Band variabel ({speech_var:.2f}) bei {speech_ratio:.0%} Energie"
 
-    # 4. Hohe Modulations-Rate = Musik oder Sprache
+    # 5. Hohe Modulations-Rate = Musik oder Sprache
     if mod_rate > config.CLASSIFIER_MAX_MOD_RATE:
         return MUSIC, min(float(mod_rate / 10), 1.0), \
             f"Modulations-Rate {mod_rate:.1f} Hz > {config.CLASSIFIER_MAX_MOD_RATE} Hz"
 
-    # 5. Breitband ohne Bass = Musik/Umgebung
+    # 6. Breitband ohne Bass = Musik/Umgebung
     if flatness > 0.5 and bass_ratio < 0.5:
         return MUSIC, float(flatness), \
             f"Breitband (Flachheit {flatness:.2f}) ohne Bass-Dominanz"
-
-    # 6. Transienter Impuls
-    peak = float(np.max(block_rms))
-    mean = float(np.mean(block_rms))
-    if peak > mean * 4.0:
-        return TRANSIENT, 0.5, f"Impuls: Peak {peak/mean:.1f}x Mittel"
 
     # 7. Bass zu schwach = nicht klar genug fuer ANC
     if bass_ratio < config.CLASSIFIER_MIN_BASS_RATIO:

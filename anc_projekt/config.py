@@ -10,7 +10,11 @@ DEVICE_NAME = "ASIO4ALL"
 INPUT_CHANNEL = 0
 OUTPUT_CHANNEL = 0
 
-GATE_THRESHOLD_DBFS = -40
+# Gate-Schwelle auf dem ROHEN Eingangssignal. -40 dBFS war fuer typische
+# Raummikrofone zu hoch (Stoerschall liegt oft bei -45..-60 dBFS) → Gate
+# dauerhaft zu → Konvergenz blieb 0 %. Wird beim START adaptiv ueberschrieben,
+# wenn calibration.json einen Rauschboden enthaelt (Rauschboden + 10 dB).
+GATE_THRESHOLD_DBFS = -55
 FADE_MS = 50
 SECONDARY_PATH_DELAY = 8
 

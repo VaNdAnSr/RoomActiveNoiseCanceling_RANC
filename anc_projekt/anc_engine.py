@@ -25,7 +25,8 @@ class FxLMSFilter:
     """
 
     def __init__(self, filter_length=None, mu=None, sample_rate=None,
-                 freq_low=None, freq_high=None, secondary_path_delay=None):
+                 freq_low=None, freq_high=None, secondary_path_delay=None,
+                 gate_threshold_dbfs=None):
         # BUG-06 fix: use `is not None` so mu=0.0 / filter_length=0 are not silently ignored
         self.N           = filter_length if filter_length is not None else config.FILTER_LENGTH
         self.mu          = mu            if mu            is not None else config.MU
@@ -38,7 +39,13 @@ class FxLMSFilter:
         self.sos = signal.butter(4, [low, high], btype='band', output='sos')
         self.zi  = signal.sosfilt_zi(self.sos)
 
-        self.gate_threshold    = 10 ** (config.GATE_THRESHOLD_DBFS / 20.0)
+        # Gate-Schwelle: konfigurierbar (z.B. adaptiv aus Kalibrierung:
+        # Rauschboden + 10 dB). Feste -40 dBFS waren fuer typische Raum-
+        # mikrofone zu hoch → Gate immer zu → Konvergenz blieb 0 %.
+        _gate_db = (gate_threshold_dbfs if gate_threshold_dbfs is not None
+                    else config.GATE_THRESHOLD_DBFS)
+        self.gate_threshold_dbfs = float(_gate_db)
+        self.gate_threshold    = 10 ** (_gate_db / 20.0)
         self.active            = False
         self.attenuation_db    = 0.0
         self._gain             = 1.0
@@ -99,8 +106,10 @@ class FxLMSFilter:
 
     def set_weights(self, weights):
         w = np.asarray(weights, dtype=np.float64)
+        # Auf denselben Bereich wie die Adaption clippen (0.1-2.0) —
+        # alte DB-Eintraege mit gain > 2 drueckten sonst match/Konvergenz auf 0.
         if len(w) == 1:
-            self._gain = float(np.clip(w[0], 0.1, 3.0))
+            self._gain = float(np.clip(w[0], 0.1, 2.0))
         # Mehrelement-Arrays (alte DB-Einträge) werden ignoriert
 
     # ── Audio-Verarbeitung ─────────────────────────────────────────────────────
@@ -114,12 +123,20 @@ class FxLMSFilter:
         # SOS-Bandpass: selektiert 20-200 Hz, numerisch stabil
         x_f, self.zi = signal.sosfilt(self.sos, x, zi=self.zi)
 
-        rms = float(np.sqrt(np.mean(x_f ** 2)))
+        rms_in = float(np.sqrt(np.mean(x ** 2)))
+        rms    = float(np.sqrt(np.mean(x_f ** 2)))
 
-        # Gate
-        if rms < self.gate_threshold:
+        # Gate: auf dem ROHEN Eingangssignal pruefen, nicht auf dem Bandpass-Signal.
+        # Das Bandpass-Signal (20-200 Hz) enthaelt nur einen Bruchteil der
+        # Gesamtenergie — gegen die Full-Scale-Schwelle (-40 dBFS) verglichen war
+        # das Gate praktisch immer geschlossen → Warmup endete nie → Konvergenz 0 %.
+        if rms_in < self.gate_threshold:
             self._rms_smooth *= 0.97
             self._rms_fast   *= 0.97
+            # Sanfter Decay (0.995/Block ≈ Halbwertszeit ~0.8 s statt ~0.08 s):
+            # bei intermittierendem Signal (Trittschall!) fiel die Anzeige
+            # sonst zwischen zwei Ereignissen sofort auf 0 % zurueck.
+            self.attenuation_db = float(self.attenuation_db * 0.995)
             return np.zeros(len(x_block), dtype=np.float32)
 
         # Schneller Tracker (Attack τ ≈ 2 Blöcke) für Transient-Detektion
@@ -158,16 +175,20 @@ class FxLMSFilter:
         self._delay_buf.clear()
         self._delay_buf.extend(combined[len(clipped):].tolist())
 
-        # BUG-04 fix: old formula was rms/anti_rms ≈ 1/gain ≈ 1 → always 0 dB.
-        # Without a separate error mic we can't measure real attenuation.
-        # Proxy: weight energy relative to signal energy reflects filter convergence.
-        # As _gain converges toward 1.0 (its equilibrium), suppression rises.
-        weight_energy = self._gain * self._gain
-        if rms > 1e-8:
-            suppression = min(weight_energy / (rms * rms + 1e-10), 1.0)
-            self.attenuation_db = float(20.0 * np.log10(1.0 + suppression * 99 + 1e-10))
-        else:
-            self.attenuation_db = 0.0
-        self.attenuation_db = float(np.clip(self.attenuation_db, 0.0, 30.0))
+        # Konvergenz-Proxy (0-30 → GUI skaliert auf 0-100 %).
+        # Ohne Fehler-Mikrofon ist echte Daempfung nicht messbar.
+        # Alte Formel (gain²/rms²) war dimensional kaputt: bei leisen Signalen
+        # saturierte sie sofort auf Maximum, bei geschlossenem Gate blieb sie 0.
+        # Neuer Proxy: Einschwing-Fortschritt nach dem Warmup (0→1 in weiteren
+        # ~2 s Signal ueber dem Gate) × Amplituden-Match des Phaseninverters
+        # (out_gain faellt bei Transienten auf 0 und blendet wieder ein).
+        progress = min((self._blocks_processed - self._warmup_blocks)
+                       / float(max(1, self._warmup_blocks)), 1.0)
+        # match nur aus _gain (Filterzustand), NICHT aus _out_gain:
+        # _out_gain faellt bei jedem Transienten kurz auf 0 — das ist
+        # gewolltes Muting, keine verlorene Konvergenz. Mit _out_gain im
+        # Produkt sprang die Anzeige bei Trittschall staendig auf 0 %.
+        match = max(0.0, 1.0 - abs(1.0 - self._gain))
+        self.attenuation_db = float(np.clip(30.0 * progress * match, 0.0, 30.0))
 
         return output

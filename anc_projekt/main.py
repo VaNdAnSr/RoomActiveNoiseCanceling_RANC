@@ -39,13 +39,18 @@ _prev_rms = 0.0
 # BUG-05 fix: flag to prevent timer-chain multiplication on repeated START
 _log_timer_active = False
 _meter_timer_active = True
-_db_history: collections.deque = collections.deque(maxlen=60)
-_rms_history: collections.deque = collections.deque(maxlen=60)
+# Verlaufsgraphen: 120 Punkte x 250 ms = 30 s Fenster.
+# Ring-Buffer (deque) → scrollt endlos, neuester Punkt immer rechts.
+_GPTS    = 120     # Datenpunkte pro Graph
+_METER_S = 0.25    # Update-Intervall in Sekunden
+_db_history: collections.deque = collections.deque(maxlen=_GPTS)
+_rms_history: collections.deque = collections.deque(maxlen=_GPTS)
 _current_input_rms: float = 0.0
 _rec_buffer: np.ndarray = None
 _rec_busy: bool = False
 _mic_gain: float = 1.0
 _mic_check_active: bool = False
+_gate_dbfs: float = float(config.GATE_THRESHOLD_DBFS)  # aktive Gate-Schwelle (ggf. adaptiv)
 
 # ── Design tokens ─────────────────────────────────────────────────────────────
 _BG    = "#0d0d12"
@@ -61,9 +66,9 @@ _GRID  = "#141420"
 _AXIS  = "#282838"
 _TICK  = "#353548"
 
-# Graph canvas geometry
-_GW, _GH     = 540, 100
-_GX0, _GX1   = -8,  60
+# Graph canvas geometry (120 px hoch fuer feinere Darstellung)
+_GW, _GH     = 540, 120
+_GX0, _GX1   = -16, _GPTS
 _GVY0, _GVY1 = -63,  3   # volume  y-range
 _GAY0, _GAY1 =  -3, 33   # attenuation y-range
 
@@ -393,24 +398,27 @@ def _redraw_vol_graph(window):
     g.erase()
     g.draw_line((0, _GVY0), (0, _GVY1), color=_AXIS)
     for y, lbl in [(0, "0"), (-20, "-20"), (-40, "-40"), (-60, "-60")]:
-        g.draw_line((-1.2, y), (0, y), color=_TICK)
-        g.draw_text(lbl, (-1.5, y), color=_DIM, font=("Segoe UI", 6),
+        g.draw_line((-2.4, y), (0, y), color=_TICK)
+        g.draw_text(lbl, (-3, y), color=_DIM, font=("Segoe UI", 6),
                     text_location=sg.TEXT_LOCATION_RIGHT)
-    g.draw_text("dBFS", (-1.5, 2), color=_TICK, font=("Segoe UI", 6),
+    g.draw_text("dBFS", (-3, 2), color=_TICK, font=("Segoe UI", 6),
                 text_location=sg.TEXT_LOCATION_RIGHT)
-    g.draw_line((0, -40), (59, -40), color=_GATE)
-    g.draw_line((0, -20), (59, -20), color=_GRID)
-    g.draw_text("0s",  (1,  -61), color=_TICK, font=("Segoe UI", 6))
-    g.draw_text("30s", (58, -61), color=_TICK, font=("Segoe UI", 6),
+    g.draw_line((0, _gate_dbfs), (_GPTS - 1, _gate_dbfs), color=_GATE)
+    g.draw_line((0, -20), (_GPTS - 1, -20), color=_GRID)
+    g.draw_text("-30s",  (2, -61), color=_TICK, font=("Segoe UI", 6))
+    g.draw_text("jetzt", (_GPTS - 3, -61), color=_TICK, font=("Segoe UI", 6),
                 text_location=sg.TEXT_LOCATION_RIGHT)
     pts = list(_rms_history)
     if len(pts) < 2:
         return
+    # Rechtsbuendig zeichnen: neuester Punkt IMMER am rechten Rand ("jetzt"),
+    # Kurve waechst von rechts nach links ein und scrollt dann endlos.
+    off = _GPTS - len(pts)
     for i in range(1, len(pts)):
-        x1, y1 = i - 1, max(_GVY0 + 0.5, min(_GVY1 - 0.5, pts[i - 1]))
-        x2, y2 = i,     max(_GVY0 + 0.5, min(_GVY1 - 0.5, pts[i]))
-        g.draw_line((x1, y1), (x2, y2),
-                    color=_GRN if pts[i] > -40.0 else "#1a6632", width=2)
+        y1 = max(_GVY0 + 0.5, min(_GVY1 - 0.5, pts[i - 1]))
+        y2 = max(_GVY0 + 0.5, min(_GVY1 - 0.5, pts[i]))
+        g.draw_line((off + i - 1, y1), (off + i, y2),
+                    color=_GRN if pts[i] > _gate_dbfs else "#1a6632", width=2)
 
 
 def _redraw_graph(window):
@@ -418,24 +426,25 @@ def _redraw_graph(window):
     g.erase()
     g.draw_line((0, _GAY0), (0, _GAY1), color=_AXIS)
     for y, lbl in [(0, "0"), (10, "33"), (20, "67"), (30, "100")]:
-        g.draw_line((-1.2, y), (0, y), color=_TICK)
-        g.draw_text(lbl, (-1.5, y), color=_DIM, font=("Segoe UI", 6),
+        g.draw_line((-2.4, y), (0, y), color=_TICK)
+        g.draw_text(lbl, (-3, y), color=_DIM, font=("Segoe UI", 6),
                     text_location=sg.TEXT_LOCATION_RIGHT)
-    g.draw_text("%", (-1.5, 31), color=_TICK, font=("Segoe UI", 6),
+    g.draw_text("%", (-3, 31), color=_TICK, font=("Segoe UI", 6),
                 text_location=sg.TEXT_LOCATION_RIGHT)
-    g.draw_line((0,  0), (59,  0), color=_GRID)
-    g.draw_line((0,  8), (59,  8), color=_GATE)
-    g.draw_line((0, 20), (59, 20), color=_GRID)
-    g.draw_text("0s",  (1,  -2), color=_TICK, font=("Segoe UI", 6))
-    g.draw_text("30s", (58, -2), color=_TICK, font=("Segoe UI", 6),
+    g.draw_line((0,  0), (_GPTS - 1,  0), color=_GRID)
+    g.draw_line((0,  8), (_GPTS - 1,  8), color=_GATE)
+    g.draw_line((0, 20), (_GPTS - 1, 20), color=_GRID)
+    g.draw_text("-30s",  (2, -2), color=_TICK, font=("Segoe UI", 6))
+    g.draw_text("jetzt", (_GPTS - 3, -2), color=_TICK, font=("Segoe UI", 6),
                 text_location=sg.TEXT_LOCATION_RIGHT)
     pts = list(_db_history)
     if len(pts) < 2:
         return
+    off = _GPTS - len(pts)   # rechtsbuendig — siehe _redraw_vol_graph
     for i in range(1, len(pts)):
-        x1, y1 = i - 1, max(_GAY0 + 0.5, min(_GAY1 - 0.5, pts[i - 1]))
-        x2, y2 = i,     max(_GAY0 + 0.5, min(_GAY1 - 0.5, pts[i]))
-        g.draw_line((x1, y1), (x2, y2),
+        y1 = max(_GAY0 + 0.5, min(_GAY1 - 0.5, pts[i - 1]))
+        y2 = max(_GAY0 + 0.5, min(_GAY1 - 0.5, pts[i]))
+        g.draw_line((off + i - 1, y1), (off + i, y2),
                     color=_GRN if pts[i] >= 8.0 else "#1a6632", width=2)
 
 
@@ -443,7 +452,7 @@ def _redraw_graph(window):
 def main():
     global audio_io, anc_filter, visualizer, pattern_db, pattern_learner
     global _trittschall_count, _log_timer_active, _meter_timer_active, _db_history, _rms_history
-    global _rec_buffer, _rec_busy, _mic_gain, _mic_check_active
+    global _rec_buffer, _rec_busy, _mic_gain, _mic_check_active, _gate_dbfs
 
     def _append_log(window, msg):
         ts = datetime.now().strftime("%H:%M:%S")
@@ -494,10 +503,10 @@ def main():
         if not _meter_timer_active:
             return
         window.write_event_value("-METER-", None)
-        t = threading.Timer(0.5, _meter_tick)
+        t = threading.Timer(_METER_S, _meter_tick)
         t.daemon = True
         t.start()
-    threading.Timer(0.5, _meter_tick).start()
+    threading.Timer(_METER_S, _meter_tick).start()
 
     def _log_tick():
         # BUG-05 fix: check flag so stopped chains don't restart themselves
@@ -545,10 +554,19 @@ def main():
                 spd = cal.get("secondary_path_delay",
                               config.SECONDARY_PATH_DELAY)              if cal else config.SECONDARY_PATH_DELAY
 
+                # Gate adaptiv aus der Kalibrierung: 10 dB ueber gemessenem
+                # Rauschboden (geclippt auf -70..-30 dBFS). Fixe -40 dBFS
+                # waren fuer leise Raummikros zu hoch → Konvergenz blieb 0 %.
+                _gate_dbfs = float(config.GATE_THRESHOLD_DBFS)
+                if cal and cal.get("noise_floor_dbfs") is not None:
+                    _gate_dbfs = float(np.clip(cal["noise_floor_dbfs"] + 10.0,
+                                               -70.0, -30.0))
+
                 anc_filter = FxLMSFilter(
                     filter_length=fl, mu=mu,
                     freq_low=config.FREQ_LOW, freq_high=freq_high,
                     secondary_path_delay=spd,
+                    gate_threshold_dbfs=_gate_dbfs,
                 )
                 anc_filter.start()
                 _trittschall_count = 0
