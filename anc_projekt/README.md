@@ -105,7 +105,7 @@ python main.py
 |---|---|---|
 | `MU` | 0.01 | Lernrate — hoeher = schneller aber instabiler |
 | `FILTER_LENGTH` | 128 | Laenger = bessere Daempfung, mehr CPU |
-| `BLOCK_SIZE` | 256 | Kleiner = weniger Latenz, mehr CPU-Last |
+| `BLOCK_SIZE` | 64 | Kleiner = weniger Latenz, mehr CPU-Last (bei Glitches: 128) |
 | `FREQ_HIGH` | 200 | Obere Grenzfrequenz in Hz |
 
 Nach Kalibrierung werden `FILTER_LENGTH` und `MU` automatisch optimiert.  

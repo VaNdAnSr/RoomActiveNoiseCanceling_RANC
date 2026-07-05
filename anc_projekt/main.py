@@ -69,7 +69,7 @@ _TICK  = "#353548"
 # Graph canvas geometry (120 px hoch fuer feinere Darstellung)
 _GW, _GH     = 540, 120
 _GX0, _GX1   = -16, _GPTS
-_GVY0, _GVY1 = -63,  3   # volume  y-range
+_GVY0, _GVY1 = -78,  3   # volume  y-range (bis -78, damit Gate bei -65..-70 sichtbar)
 _GAY0, _GAY1 =  -3, 33   # attenuation y-range
 
 
@@ -397,7 +397,7 @@ def _redraw_vol_graph(window):
     g = window["-GRAPH-VOL-"]
     g.erase()
     g.draw_line((0, _GVY0), (0, _GVY1), color=_AXIS)
-    for y, lbl in [(0, "0"), (-20, "-20"), (-40, "-40"), (-60, "-60")]:
+    for y, lbl in [(0, "0"), (-20, "-20"), (-40, "-40"), (-60, "-60"), (-75, "-75")]:
         g.draw_line((-2.4, y), (0, y), color=_TICK)
         g.draw_text(lbl, (-3, y), color=_DIM, font=("Segoe UI", 6),
                     text_location=sg.TEXT_LOCATION_RIGHT)
@@ -405,8 +405,8 @@ def _redraw_vol_graph(window):
                 text_location=sg.TEXT_LOCATION_RIGHT)
     g.draw_line((0, _gate_dbfs), (_GPTS - 1, _gate_dbfs), color=_GATE)
     g.draw_line((0, -20), (_GPTS - 1, -20), color=_GRID)
-    g.draw_text("-30s",  (2, -61), color=_TICK, font=("Segoe UI", 6))
-    g.draw_text("jetzt", (_GPTS - 3, -61), color=_TICK, font=("Segoe UI", 6),
+    g.draw_text("-30s",  (2, -71), color=_TICK, font=("Segoe UI", 6))
+    g.draw_text("jetzt", (_GPTS - 3, -71), color=_TICK, font=("Segoe UI", 6),
                 text_location=sg.TEXT_LOCATION_RIGHT)
     pts = list(_rms_history)
     if len(pts) < 2:
@@ -554,13 +554,15 @@ def main():
                 spd = cal.get("secondary_path_delay",
                               config.SECONDARY_PATH_DELAY)              if cal else config.SECONDARY_PATH_DELAY
 
-                # Gate adaptiv aus der Kalibrierung: 10 dB ueber gemessenem
-                # Rauschboden (geclippt auf -70..-30 dBFS). Fixe -40 dBFS
-                # waren fuer leise Raummikros zu hoch → Konvergenz blieb 0 %.
+                # Gate adaptiv aus der Kalibrierung: GATE_CAL_OFFSET_DB (6 dB)
+                # ueber gemessenem Rauschboden (geclippt auf -75..-30 dBFS).
+                # Frueher +10 dB / min -70: leiser Trittschall-Bass von oben
+                # (-65..-70 dBFS) kam damit nicht durchs Gate.
                 _gate_dbfs = float(config.GATE_THRESHOLD_DBFS)
                 if cal and cal.get("noise_floor_dbfs") is not None:
-                    _gate_dbfs = float(np.clip(cal["noise_floor_dbfs"] + 10.0,
-                                               -70.0, -30.0))
+                    _gate_dbfs = float(np.clip(
+                        cal["noise_floor_dbfs"] + config.GATE_CAL_OFFSET_DB,
+                        -75.0, -30.0))
 
                 anc_filter = FxLMSFilter(
                     filter_length=fl, mu=mu,

@@ -74,19 +74,30 @@ class AudioIO:
                 "Kein Ausgabegeraet gefunden.\n"
                 "Bitte Lautsprecher anschliessen und Geraet auswaehlen."
             )
-        try:
-            self._stream = sd.Stream(
-                device=(in_dev, out_dev),
-                samplerate=config.SAMPLE_RATE,
-                blocksize=config.BLOCK_SIZE,
-                dtype="float32",
-                channels=(1, 1),
-                callback=self._callback,
-                latency="low",
-            )
-            self._stream.start()
-        except Exception as e:
-            raise RuntimeError(f"Audiostream konnte nicht gestartet werden: {e}")
+        # Explizit niedrige Latenz anfordern (config.STREAM_LATENCY, z.B. 5 ms).
+        # PortAudio behandelt den Wert als Vorschlag und clippt auf das
+        # Geraete-Minimum — MME kann real nicht unter ~20-40 ms pro Richtung.
+        # Fallback auf 'low', falls der Treiber den expliziten Wert ablehnt.
+        last_err = None
+        for lat in (config.STREAM_LATENCY, "low"):
+            try:
+                self._stream = sd.Stream(
+                    device=(in_dev, out_dev),
+                    samplerate=config.SAMPLE_RATE,
+                    blocksize=config.BLOCK_SIZE,
+                    dtype="float32",
+                    channels=(1, 1),
+                    callback=self._callback,
+                    latency=lat,
+                )
+                self._stream.start()
+                last_err = None
+                break
+            except Exception as e:
+                last_err = e
+                self._stream = None
+        if last_err is not None:
+            raise RuntimeError(f"Audiostream konnte nicht gestartet werden: {last_err}")
         self._running = True
         self._stopping = False
         self._fade_pos = 0

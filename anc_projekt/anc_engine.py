@@ -64,9 +64,32 @@ class FxLMSFilter:
         self._secondary_path_delay = _delay
         self._delay_buf = collections.deque([0.0] * _delay, maxlen=_delay)
 
+        # ── Zeitbasierte Glaettungs-Koeffizienten ───────────────────────────
+        # Frueher als feste Pro-Block-Konstanten fuer 256er-Bloecke getunt
+        # (0.4 / 0.05 / 0.97 / 0.995). Seit BLOCK_SIZE=64 laeuft der Callback
+        # 4x oefter — Konstanten werden jetzt aus Zeitkonstanten abgeleitet,
+        # damit das Zeitverhalten unabhaengig von BLOCK_SIZE gleich bleibt.
+        _block_dt = config.BLOCK_SIZE / float(self.sample_rate)
+        # RMS-Tracker: Attack ~12 ms (Transient-Detektion) / Baseline ~116 ms
+        self._ALPHA_FAST = 1.0 - float(np.exp(-_block_dt / 0.012))
+        self._ALPHA_SLOW = 1.0 - float(np.exp(-_block_dt / 0.116))
+        # Decay bei geschlossenem Gate (~190 ms) und fuer die Anzeige
+        # (Halbwertszeit ~0.8 s — Trittschall-Pausen ueberbruecken)
+        self._GATE_DECAY = float(np.exp(-_block_dt / 0.19))
+        self._ATT_DECAY  = float(np.exp(-_block_dt / 1.16))
+        # Gate-Envelope (Peak-Hold, Release ~50 ms): bei BLOCK_SIZE=64 ist ein
+        # Block (1.45 ms) viel kuerzer als eine Bass-Periode (50 Hz = 20 ms) —
+        # das Block-RMS pendelt innerhalb JEDER Schwingung durch Null. Ein
+        # instantanes Gate flackerte deshalb pro Periode auf/zu und zerhackte
+        # das Anti-Signal. Envelope haelt das Gate ueber Nulldurchgaenge offen.
+        self._GATE_RELEASE = float(np.exp(-_block_dt / 0.05))
+        self._gate_env     = 0.0
+        # Gain-Adaption: entspricht mu*0.05 pro 256er-Block (≈ mu*8.6 / s)
+        self._gain_adapt = self.mu * 8.6 * _block_dt
+
         # ── Divergenz-Erkennung (Larsen-/Rueckkopplungsschutz) ──────────────
-        # EMA-Fenster ~0.5 s: bei 44100 Hz / 256 Samples ≈ 172 Bloecke/s → α ≈ 0.02
-        self._DIV_ALPHA          = 0.02
+        # EMA-Fenster ~0.5 s, aus der Block-Dauer abgeleitet
+        self._DIV_ALPHA          = 1.0 - float(np.exp(-_block_dt / 0.5))
         self._rms_in_ema         = 0.0   # gleitender RMS des Eingangssignals
         self._rms_anti_ema       = 0.0   # gleitender RMS des Anti-Signals
         self._clip_frac_ema      = 0.0   # Anteil geclippter Samples (EMA)
@@ -93,6 +116,7 @@ class FxLMSFilter:
         self._blocks_processed = 0
         self._rms_smooth       = 0.0
         self._rms_fast         = 0.0
+        self._gate_env         = 0.0
         self._out_gain         = 1.0
         self._hold_blocks      = 0
         # Delay-Buffer zurücksetzen (gespeicherten Wert verwenden, nicht config-Konstante)
@@ -166,22 +190,24 @@ class FxLMSFilter:
         # Das Bandpass-Signal (20-200 Hz) enthaelt nur einen Bruchteil der
         # Gesamtenergie — gegen die Full-Scale-Schwelle (-40 dBFS) verglichen war
         # das Gate praktisch immer geschlossen → Warmup endete nie → Konvergenz 0 %.
-        if rms_in < self.gate_threshold:
-            self._rms_smooth   *= 0.97
-            self._rms_fast     *= 0.97
+        # Peak-Hold-Envelope statt Block-RMS (s. __init__: Bass-Nulldurchgaenge).
+        self._gate_env = max(rms_in, self._gate_env * self._GATE_RELEASE)
+        if self._gate_env < self.gate_threshold:
+            self._rms_smooth   *= self._GATE_DECAY
+            self._rms_fast     *= self._GATE_DECAY
             # Divergenz-Tracker abklingen lassen (kein Output → keine Rueckkopplung)
-            self._rms_in_ema    *= 0.97
-            self._rms_anti_ema  *= 0.97
-            self._clip_frac_ema *= 0.97
-            # Sanfter Decay (0.995/Block ≈ Halbwertszeit ~0.8 s statt ~0.08 s):
-            # bei intermittierendem Signal (Trittschall!) fiel die Anzeige
-            # sonst zwischen zwei Ereignissen sofort auf 0 % zurueck.
-            self.attenuation_db = float(self.attenuation_db * 0.995)
+            self._rms_in_ema    *= self._GATE_DECAY
+            self._rms_anti_ema  *= self._GATE_DECAY
+            self._clip_frac_ema *= self._GATE_DECAY
+            # Sanfter Decay (Halbwertszeit ~0.8 s): bei intermittierendem
+            # Signal (Trittschall!) fiel die Anzeige sonst zwischen zwei
+            # Ereignissen sofort auf 0 % zurueck.
+            self.attenuation_db = float(self.attenuation_db * self._ATT_DECAY)
             return np.zeros(len(x_block), dtype=np.float32)
 
-        # Schneller Tracker (Attack τ ≈ 2 Blöcke) für Transient-Detektion
-        self._rms_fast   = 0.4 * rms + 0.6 * self._rms_fast
-        self._rms_smooth = 0.05 * rms + 0.95 * self._rms_smooth
+        # Schneller Tracker (Attack τ ≈ 12 ms) für Transient-Detektion
+        self._rms_fast   = self._ALPHA_FAST * rms + (1.0 - self._ALPHA_FAST) * self._rms_fast
+        self._rms_smooth = self._ALPHA_SLOW * rms + (1.0 - self._ALPHA_SLOW) * self._rms_smooth
         self._blocks_processed += 1
 
         # Lernphase: Filter einschwingen lassen, noch keine Ausgabe
@@ -224,7 +250,7 @@ class FxLMSFilter:
             return np.zeros(len(x_block), dtype=np.float32)
 
         # Sehr langsame Gain-Adaption (korrigiert Raumakustik-Amplitude)
-        self._gain += self.mu * 0.05 * (1.0 - self._gain)
+        self._gain += self._gain_adapt * (1.0 - self._gain)
         self._gain  = float(np.clip(self._gain, 0.1, 2.0))
 
         clipped = np.clip(anti, -0.9, 0.9).astype(np.float32)

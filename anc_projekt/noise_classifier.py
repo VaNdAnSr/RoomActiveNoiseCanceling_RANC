@@ -43,7 +43,10 @@ def classify(audio_blocks, sample_rate=None):
 
     total_p  = band_power(20, min(sr / 2, 8000))
     bass_p   = band_power(20, 200)
+    low_bass_p = band_power(20, 80)   # Trittschall-Kernbereich
     speech_p = band_power(300, 3000)
+
+    rms_dbfs = 20.0 * np.log10(max(float(np.sqrt(np.mean(combined ** 2))), 1e-10))
 
     bass_ratio   = bass_p   / total_p
     speech_ratio = speech_p / total_p
@@ -126,6 +129,23 @@ def classify(audio_blocks, sample_rate=None):
     if mod_rate > config.CLASSIFIER_MAX_MOD_RATE:
         return MUSIC, min(float(mod_rate / 10), 1.0), \
             f"Modulations-Rate {mod_rate:.1f} Hz > {config.CLASSIFIER_MAX_MOD_RATE} Hz"
+
+    # 5b. Leiser Trittschall-Bass (2026-07-05): sehr leise Signale
+    #     (< CLASSIFIER_QUIET_DBFS) werden vom breitbandigen Mikrofon-
+    #     rauschen verduennt → bass_ratio faellt unter 0.60 und das Signal
+    #     landete via Regel 6/7 bei MUSIC/UNKNOWN, obwohl die Nutz-Energie
+    #     klar bei 20-80 Hz liegt. Gelockerte SNR-/Bass-Anforderung:
+    #     bass_ratio >= 0.40 reicht, WENN der Bass selbst tieffrequent
+    #     dominiert ist (20-80 Hz Anteil) und kein Sprach-Verdacht besteht.
+    #     Muss VOR Regel 6 stehen (Flatness-Regel wuerde sonst greifen).
+    if (rms_dbfs < config.CLASSIFIER_QUIET_DBFS
+            and bass_ratio >= config.CLASSIFIER_QUIET_MIN_BASS_RATIO
+            and low_bass_p / bass_p >= config.CLASSIFIER_QUIET_LOW_BASS_FRAC
+            and speech_ratio < 0.10):
+        confidence = round(min(bass_ratio / 0.6, 1.0) * 0.8, 3)
+        return NUISANCE, confidence, \
+            f"Leiser Tiefbass ({rms_dbfs:.0f} dBFS, Bass {bass_ratio:.0%}, " \
+            f"20-80Hz {low_bass_p / bass_p:.0%}) — Trittschall"
 
     # 6. Breitband ohne Bass = Musik/Umgebung
     if flatness > 0.5 and bass_ratio < 0.5:

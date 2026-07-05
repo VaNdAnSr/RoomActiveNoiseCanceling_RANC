@@ -6,20 +6,30 @@ import matplotlib.animation as animation
 import config
 
 
+# FFT-Fenster fuer die Spektrum-Anzeige (2026-07-05): frueher wurde ueber
+# einen einzelnen Block ge-FFT-et — bei BLOCK_SIZE=64 waere die Aufloesung
+# 689 Hz/Bin und der 20-200-Hz-Bereich unsichtbar. Stattdessen sammelt der
+# Visualizer die letzten _FFT_N Samples (4096 ≈ 93 ms → 10.8 Hz/Bin).
+_FFT_N = 4096
+
+
 class Visualizer:
     def __init__(self):
         self._lock = threading.Lock()
-        self._input_block = np.zeros(config.BLOCK_SIZE)
-        self._output_block = np.zeros(config.BLOCK_SIZE)
+        self._input_block = np.zeros(_FFT_N)
+        self._output_block = np.zeros(_FFT_N)
         self._latency_ms = 0.0
         self._attenuation_db = 0.0
         self._thread = None
         self._running = False
 
     def update_data(self, input_block, output_block, latency_ms=0.0, attenuation_db=0.0):
+        ib = np.asarray(input_block, dtype=float)
+        ob = np.asarray(output_block, dtype=float)
         with self._lock:
-            self._input_block = np.array(input_block, dtype=float)
-            self._output_block = np.array(output_block, dtype=float)
+            # Ring-Buffer: letzte _FFT_N Samples behalten (billig, kein FFT hier)
+            self._input_block  = np.concatenate([self._input_block,  ib])[-_FFT_N:]
+            self._output_block = np.concatenate([self._output_block, ob])[-_FFT_N:]
             self._latency_ms = latency_ms
             self._attenuation_db = attenuation_db
 
@@ -54,7 +64,7 @@ class Visualizer:
         ax.text(config.FREQ_LOW + 3, -3, f"ANC ({config.FREQ_LOW}–{config.FREQ_HIGH} Hz)",
                 color="#00e872", fontsize=7, alpha=0.7, va="top")
 
-        freqs = np.fft.rfftfreq(config.BLOCK_SIZE, d=1.0 / config.SAMPLE_RATE)
+        freqs = np.fft.rfftfreq(_FFT_N, d=1.0 / config.SAMPLE_RATE)
         mask = freqs <= 500
         f_plot = freqs[mask]
 

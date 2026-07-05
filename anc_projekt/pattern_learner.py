@@ -12,7 +12,10 @@ import config
 CONVERGENCE_ATT_DB = 8.0
 CONVERGENCE_SECS = 8.0       # Trittschall ist kurz (5-10 Schritte ≈ 5-10 s)
 MATCH_THRESHOLD = 0.85
-AUDIO_HISTORY_BLOCKS = 16
+# Zeitbasiert statt fixer Block-Anzahl (2026-07-05): 16 Bloecke waren bei
+# BLOCK_SIZE=256 ≈ 93 ms Audio — bei BLOCK_SIZE=64 nur noch 23 ms, zu wenig
+# fuer Fingerprint/Klassifikation (eine 20-Hz-Periode dauert 50 ms).
+AUDIO_HISTORY_BLOCKS = max(16, int(round(0.1 * config.SAMPLE_RATE / config.BLOCK_SIZE)))
 
 
 class PatternLearner:

@@ -1,9 +1,21 @@
 import os
 
 SAMPLE_RATE = 44100
-BLOCK_SIZE = 256
+# BLOCK_SIZE 256 → 64 (2026-07-05): Latenz-Reduktion. 256 Samples = 5.8 ms
+# pro Block; mit Treiber-Puffern lag die hoerbare Latenz bei ~100 ms — bei
+# 100 Hz sind das 10 Perioden Phasenfehler → Anti-Signal VERSTAERKT statt
+# loescht. 64 Samples = 1.45 ms/Block, theoretisches Minimum Round-Trip
+# 2× 1.45 ms ≈ 2.9 ms. Bei Audio-Glitches (Knacken/Aussetzer): 128 als
+# Kompromiss waehlen.
+BLOCK_SIZE = 64
 FILTER_LENGTH = 128
 MU = 0.01
+
+# Gewuenschte Stream-Latenz fuer sounddevice (Sekunden pro Richtung).
+# PortAudio behandelt das als Vorschlag und clippt auf das Geraete-Minimum.
+# MME (aktuell einziger funktionierender Host-API laut Tests) kann real
+# nicht unter ~20-40 ms pro Richtung — fuer <10 ms ist ASIO/WASAPI noetig.
+STREAM_LATENCY = 0.005
 FREQ_LOW = 20
 FREQ_HIGH = 200
 DEVICE_NAME = "ASIO4ALL"
@@ -12,9 +24,15 @@ OUTPUT_CHANNEL = 0
 
 # Gate-Schwelle auf dem ROHEN Eingangssignal. -40 dBFS war fuer typische
 # Raummikrofone zu hoch (Stoerschall liegt oft bei -45..-60 dBFS) → Gate
-# dauerhaft zu → Konvergenz blieb 0 %. Wird beim START adaptiv ueberschrieben,
-# wenn calibration.json einen Rauschboden enthaelt (Rauschboden + 10 dB).
-GATE_THRESHOLD_DBFS = -55
+# dauerhaft zu → Konvergenz blieb 0 %.
+# -55 → -65 (2026-07-05): leiser Trittschall von oben liegt bei -65..-70 dBFS
+# und wurde vom Gate blockiert. Wird beim START adaptiv ueberschrieben, wenn
+# calibration.json einen Rauschboden enthaelt (Rauschboden + GATE_CAL_OFFSET_DB).
+GATE_THRESHOLD_DBFS = -65
+
+# Adaptiver Gate-Offset ueber dem kalibrierten Rauschboden (dB).
+# 10 → 6 dB (2026-07-05): leiser Trittschall-Bass kam sonst nicht durchs Gate.
+GATE_CAL_OFFSET_DB = 6.0
 FADE_MS = 50
 SECONDARY_PATH_DELAY = 8
 
@@ -48,3 +66,13 @@ CLASSIFIER_MAX_RMS_VARIANCE = 0.40
 # Maximal erlaubte Energie-Modulations-Rate in Hz
 # Sprach-Silben: 2-8 Hz; Maschinenbass: <1 Hz
 CLASSIFIER_MAX_MOD_RATE = 3.0
+
+# ── Leiser Trittschall-Bass (2026-07-05) ──────────────────────────────
+# Sehr leise Signale (< CLASSIFIER_QUIET_DBFS RMS) werden vom breitbandigen
+# Mikrofonrauschen verduennt → bass_ratio faellt unter die normale 0.60-
+# Schwelle, obwohl die NUTZ-Energie klar bei 20-80 Hz liegt. Fuer solche
+# Signale gilt eine gelockerte Bass-Schwelle, sofern die Bass-Energie
+# selbst tieffrequent dominiert ist (20-80 Hz Anteil am Bass-Band).
+CLASSIFIER_QUIET_DBFS          = -55.0  # ab hier gilt "leises Signal"
+CLASSIFIER_QUIET_MIN_BASS_RATIO = 0.40  # gelockerte Bass-Schwelle
+CLASSIFIER_QUIET_LOW_BASS_FRAC  = 0.60  # 20-80 Hz Anteil innerhalb 20-200 Hz
