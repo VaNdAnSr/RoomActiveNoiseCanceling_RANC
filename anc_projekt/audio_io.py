@@ -45,6 +45,15 @@ def _fade_curve(n, fade_in=True):
     return c if fade_in else c[::-1]
 
 
+def _is_wasapi(device_index):
+    """True wenn das Geraet zur Windows-WASAPI-Host-API gehoert."""
+    try:
+        info = sd.query_devices(device_index)
+        return "wasapi" in sd.query_hostapis(info["hostapi"])["name"].lower()
+    except Exception:
+        return False
+
+
 class AudioIO:
     def __init__(self, device_index=None, process_callback=None,
                  input_device=None, output_device=None):
@@ -58,6 +67,11 @@ class AudioIO:
         self._fade_samples = int(config.SAMPLE_RATE * config.FADE_MS / 1000.0)
         self._fade_pos = 0
         self.latency_ms = 0.0
+        # Aktiver Host-Modus nach start(): "WASAPI Exclusive" | "MME" | "Standard"
+        self.host_mode = None
+        # Deutsche Warnung wenn der WASAPI-Exclusive-Versuch scheiterte
+        # und auf MME zurueckgefallen wurde (main.py kann das anzeigen).
+        self.fallback_warning = None
 
     def start(self):
         if self._running:
@@ -74,29 +88,63 @@ class AudioIO:
                 "Kein Ausgabegeraet gefunden.\n"
                 "Bitte Lautsprecher anschliessen und Geraet auswaehlen."
             )
+        # ── Stream-Konfigurationen in Prioritaets-Reihenfolge ────────────────
+        # 1) WASAPI Exclusive (11-13 ms Latenz, getestet 2026-07-05):
+        #    nur wenn config.USE_WASAPI_EXCLUSIVE gesetzt ist UND beide
+        #    Geraete zur WASAPI-Host-API gehoeren. extra_settings braucht
+        #    ein Tupel (Input-Settings, Output-Settings) fuer Duplex.
+        # 2) Fallback: MME-Geraete aus config (MME_INPUT/OUTPUT_DEVICE),
+        #    hoehere Latenz ~20-40 ms pro Richtung — mit deutscher Warnung.
+        # Waehlt der Nutzer in der GUI ein Nicht-WASAPI-Geraet, wird es
+        # unveraendert ohne Exclusive-Settings geoeffnet ("Standard").
+        attempts = []
+        if (getattr(config, "USE_WASAPI_EXCLUSIVE", False)
+                and _is_wasapi(in_dev) and _is_wasapi(out_dev)):
+            try:
+                _excl = (sd.WasapiSettings(exclusive=True),
+                         sd.WasapiSettings(exclusive=True))
+                attempts.append(((in_dev, out_dev), _excl, "WASAPI Exclusive"))
+            except Exception:
+                pass  # PortAudio-Build ohne WASAPI-Support
+            attempts.append(((config.MME_INPUT_DEVICE, config.MME_OUTPUT_DEVICE),
+                             None, "MME"))
+        else:
+            attempts.append(((in_dev, out_dev), None, "Standard"))
+
         # Explizit niedrige Latenz anfordern (config.STREAM_LATENCY, z.B. 5 ms).
         # PortAudio behandelt den Wert als Vorschlag und clippt auf das
-        # Geraete-Minimum — MME kann real nicht unter ~20-40 ms pro Richtung.
-        # Fallback auf 'low', falls der Treiber den expliziten Wert ablehnt.
+        # Geraete-Minimum. Fallback auf 'low', falls der Treiber den
+        # expliziten Wert ablehnt.
         last_err = None
-        for lat in (config.STREAM_LATENCY, "low"):
-            try:
-                self._stream = sd.Stream(
-                    device=(in_dev, out_dev),
-                    samplerate=config.SAMPLE_RATE,
-                    blocksize=config.BLOCK_SIZE,
-                    dtype="float32",
-                    channels=(1, 1),
-                    callback=self._callback,
-                    latency=lat,
-                )
-                self._stream.start()
-                last_err = None
+        self.host_mode = None
+        self.fallback_warning = None
+        for devs, extra, mode in attempts:
+            for lat in (config.STREAM_LATENCY, "low"):
+                try:
+                    self._stream = sd.Stream(
+                        device=devs,
+                        samplerate=config.SAMPLE_RATE,
+                        blocksize=config.BLOCK_SIZE,
+                        dtype="float32",
+                        channels=(1, 1),
+                        callback=self._callback,
+                        latency=lat,
+                        extra_settings=extra,
+                    )
+                    self._stream.start()
+                    last_err = None
+                    self.host_mode = mode
+                    break
+                except Exception as e:
+                    last_err = e
+                    self._stream = None
+            if self._stream is not None:
                 break
-            except Exception as e:
-                last_err = e
-                self._stream = None
-        if last_err is not None:
+            if mode == "WASAPI Exclusive":
+                self.fallback_warning = ("WASAPI Exclusive nicht verfügbar — "
+                                         "Fallback auf MME (höhere Latenz)")
+                print(f"WARNUNG: {self.fallback_warning}  [{last_err}]")
+        if self._stream is None:
             raise RuntimeError(f"Audiostream konnte nicht gestartet werden: {last_err}")
         self._running = True
         self._stopping = False

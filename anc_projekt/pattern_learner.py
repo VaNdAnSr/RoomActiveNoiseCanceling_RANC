@@ -12,6 +12,13 @@ import config
 CONVERGENCE_ATT_DB = 8.0
 CONVERGENCE_SECS = 8.0       # Trittschall ist kurz (5-10 Schritte ≈ 5-10 s)
 MATCH_THRESHOLD = 0.85
+# ── Predictive ANC (2026-07-06) ──────────────────────────────────────────
+# Early-Match: schon nach EARLY_MATCH_BLOCKS gepufferten Bloecken gegen die
+# DB matchen — bevor der Hauptschall vollstaendig angekommen ist. Wegen der
+# sehr kurzen Analyse (4 x 64 Samples ≈ 5.8 ms → grobe FFT-Aufloesung) gilt
+# eine deutlich strengere Schwelle als beim regulaeren Matching (0.85).
+EARLY_MATCH_BLOCKS = 4
+EARLY_MATCH_THRESHOLD = 0.92
 # Zeitbasiert statt fixer Block-Anzahl (2026-07-05): 16 Bloecke waren bei
 # BLOCK_SIZE=256 ≈ 93 ms Audio — bei BLOCK_SIZE=64 nur noch 23 ms, zu wenig
 # fuer Fingerprint/Klassifikation (eine 20-Hz-Periode dauert 50 ms).
@@ -27,6 +34,7 @@ class PatternLearner:
         self._current_id = None
         self._current_name = None
         self._current_score = 0.0
+        self._early_match_done = False   # Predictive ANC: nur einmal pro Session
         self._last_label = nc.UNKNOWN
         self._last_confidence = 0.0
         self._last_reason = ""
@@ -114,6 +122,54 @@ class PatternLearner:
             return match
         return None
 
+    def try_early_match(self, audio_block=None):
+        """
+        Predictive ANC (2026-07-06): fruehes Matching nach nur
+        EARLY_MATCH_BLOCKS (4) gepufferten Bloecken — statt der vollen
+        AUDIO_HISTORY_BLOCKS wie bei try_match_and_load(). Ziel: bekannte
+        Muster erkennen, waehrend der Hauptschall noch ankommt, damit
+        anc_engine.preload_weights() die Gewichte SOFORT setzen kann.
+
+        Muss aus einem Hintergrund-Thread aufgerufen werden — NIE aus dem
+        Audio-Callback (FFT + SQLite-Zugriff). feed() befuellt den Puffer
+        bereits aus dem Audio-Thread; audio_block ist optional und wird,
+        falls uebergeben, nur dem Snapshot angehaengt (Puffer bleibt
+        unveraendert).
+
+        Rueckgabe: match-dict (id, name, score, weights) oder None.
+        Feuert on_pattern_matched nur bei Score > EARLY_MATCH_THRESHOLD
+        (0.92) — strenger als regulaer, weil die Datenbasis winzig ist.
+        Keine Klassifikation hier (zu wenig Audio fuer classify()); der
+        strenge Score ersetzt den Schutz, und try_match_and_load() prueft
+        spaeter regulaer nach.
+        """
+        with self._lock:
+            if self._early_match_done or self._current_id is not None:
+                return None
+            if len(self._audio_buf) < EARLY_MATCH_BLOCKS:
+                return None
+            snapshot = list(self._audio_buf)
+        if audio_block is not None:
+            snapshot.append(np.asarray(audio_block))
+
+        try:
+            fp = extract_fingerprint(snapshot)
+            match = self._db.find_best_match(fp, EARLY_MATCH_THRESHOLD)
+        except Exception:
+            return None  # Fehler im Hintergrund-Thread nie propagieren
+        if match is None:
+            return None
+
+        with self._lock:
+            self._early_match_done = True
+            self._current_id = match["id"]
+            self._current_name = match["name"]
+            self._current_score = match["score"]
+        self._db.update_usage(match["id"], 0.0)
+        if self.on_pattern_matched:
+            self.on_pattern_matched(match["name"], match["score"])
+        return match
+
     def reset(self):
         with self._lock:
             self._audio_buf.clear()
@@ -121,6 +177,7 @@ class PatternLearner:
             self._current_id = None
             self._current_name = None
             self._current_score = 0.0
+            self._early_match_done = False
 
     def get_current_pattern(self):
         with self._lock:

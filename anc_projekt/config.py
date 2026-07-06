@@ -19,6 +19,21 @@ STREAM_LATENCY = 0.005
 FREQ_LOW = 20
 FREQ_HIGH = 200
 DEVICE_NAME = "ASIO4ALL"
+
+# ── Audio-Geraete (2026-07-05): WASAPI Exclusive statt MME ────────────
+# WASAPI Exclusive lief auf diesem System mit 11-13 ms Latenz (getestet).
+# MME (Geraet 1/3) schafft real nur ~20-40 ms pro Richtung und dient nur
+# noch als automatischer Fallback (siehe audio_io.py).
+INPUT_DEVICE  = 12   # [Windows WASAPI] Eingang (High Definition Audio Device)   — war: 1 (MME)
+OUTPUT_DEVICE = 10   # [Windows WASAPI] Lautsprecher (High Definition Audio Device) — war: 3 (MME)
+USE_WASAPI_EXCLUSIVE = True
+
+# MME-Fallback-Geraete, falls WASAPI Exclusive nicht verfuegbar ist
+# (Geraet belegt, Treiber verweigert Exclusive-Mode, Samplerate nicht
+# unterstuetzt). audio_io.py setzt USE_WASAPI_EXCLUSIVE dann temporaer
+# auf False und faellt auf diese Geraete zurueck.
+MME_INPUT_DEVICE  = 1
+MME_OUTPUT_DEVICE = 3
 INPUT_CHANNEL = 0
 OUTPUT_CHANNEL = 0
 

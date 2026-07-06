@@ -172,6 +172,32 @@ class FxLMSFilter:
             self._gain = float(np.clip(w[0], 0.1, 2.0))
         # Mehrelement-Arrays (alte DB-Einträge) werden ignoriert
 
+    def preload_weights(self, weights):
+        """
+        Predictive ANC (2026-07-06): Gewichte aus der Pattern-DB SOFORT
+        vorladen, sobald ein bekanntes Muster in den ersten Millisekunden
+        erkannt wurde — noch bevor der Hauptschall vollstaendig da ist.
+
+        Unterschied zu set_weights():
+        - _gain startet mindestens bei 0.3 (nicht 0/0.1), damit das
+          Anti-Signal sofort wirkt; die langsame Gain-Adaption zieht den
+          Wert danach regulaer Richtung 1.0.
+        - Die Warmup-Phase wird uebersprungen — sonst bliebe der Ausgang
+          trotz geladener Gewichte weitere ~2 s stumm und der zeitliche
+          Vorteil des Early-Match verpuffte.
+        Nur einfache float/int-Zuweisungen (GIL-atomar) — darf aus einem
+        Hintergrund-Thread aufgerufen werden, NIE aus dem Audio-Callback.
+        """
+        try:
+            w = np.asarray(weights, dtype=np.float64).ravel()
+            g = float(w[0]) if w.size >= 1 else 0.3
+        except Exception:
+            g = 0.3
+        # Startwert 0.3: Filter wirkt sofort, ohne volle Konvergenz abzuwarten
+        self._gain = float(np.clip(max(g, 0.3), 0.3, 2.0))
+        self._blocks_processed = max(self._blocks_processed,
+                                     self._warmup_blocks + 1)
+
     # ── Audio-Verarbeitung ─────────────────────────────────────────────────────
 
     def run(self, x_block):

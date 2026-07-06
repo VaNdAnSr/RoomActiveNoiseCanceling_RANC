@@ -464,8 +464,14 @@ def main():
 
     # ── Settings laden ─────────────────────────────────────────────────────────
     _settings      = load_settings()
-    _def_in        = find_combo_entry(input_list,  _settings.get("input_device_index"))
-    _def_out       = find_combo_entry(output_list, _settings.get("output_device_index"))
+    # Default: WASAPI-Geraete aus config (INPUT/OUTPUT_DEVICE = 12/10),
+    # falls noch keine Auswahl in settings.json gespeichert ist.
+    _def_in        = find_combo_entry(input_list,
+                                      _settings.get("input_device_index",
+                                                    config.INPUT_DEVICE))
+    _def_out       = find_combo_entry(output_list,
+                                      _settings.get("output_device_index",
+                                                    config.OUTPUT_DEVICE))
     _saved_gain    = int(_settings.get("mic_gain", 1))
     _saved_wide    = bool(_settings.get("mode_wide", False))
     _mic_gain      = float(_saved_gain)
@@ -597,9 +603,22 @@ def main():
                     pattern_learner.on_signal_protected = _on_protected
 
                     # BUG-02 fix: initial DB-Lookup im Hintergrund-Thread statt Audio-Callback.
-                    # Wartet bis feed() genug Bloecke gepuffert hat, dann sucht passende Muster.
+                    # Predictive ANC (2026-07-06): zuerst Early-Match-Polling —
+                    # try_early_match() greift schon nach 4 gepufferten Bloecken
+                    # (~6 ms Audio) und laedt bei Score > 0.92 die Gewichte
+                    # SOFORT via preload_weights() (Warmup wird uebersprungen,
+                    # _gain startet >= 0.3). Erst wenn innerhalb von 1.5 s kein
+                    # Early-Match gelingt, folgt das regulaere try_match_and_load()
+                    # mit vollem Puffer + Klassifikation (wie bisher nach ~2 s).
                     def _do_initial_match(pl=pattern_learner, af=anc_filter):
-                        time.sleep(2.0)  # feed() braucht ~0.1 s fuer 16 Bloecke; 2 s Puffer
+                        deadline = time.time() + 1.5
+                        while time.time() < deadline:
+                            match = pl.try_early_match()
+                            if match is not None:
+                                af.preload_weights(match["weights"])
+                                return
+                            time.sleep(0.01)
+                        time.sleep(0.5)  # feed() hat jetzt sicher vollen Puffer
                         match = pl.try_match_and_load()
                         if match is not None:
                             af.set_weights(match["weights"])
@@ -608,7 +627,15 @@ def main():
                     pattern_learner = None
 
                 window["-DOT-"].update(text_color=_GRN)
-                window["-STATUS-"].update("Aktiv", text_color=_TEXT)
+                # Host-Modus anzeigen; bei WASAPI-Exclusive-Fehlschlag deutsche Warnung
+                if audio_io.fallback_warning:
+                    window["-STATUS-"].update(f"⚠ {audio_io.fallback_warning}",
+                                              text_color="#ff9900")
+                    _append_log(window, audio_io.fallback_warning)
+                else:
+                    window["-STATUS-"].update(
+                        f"Aktiv ({audio_io.host_mode})" if audio_io.host_mode else "Aktiv",
+                        text_color=_TEXT)
                 window["-PATTERN-"].update("— (suche...)")
 
                 # BUG-05 fix: nur eine Timer-Kette starten, auch bei mehrfachem START
