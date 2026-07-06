@@ -21,20 +21,14 @@ FREQ_HIGH = 200
 DEVICE_NAME = "ASIO4ALL"
 
 # ── Audio-Geraete ─────────────────────────────────────────────────────
-# WASAPI Device 15 (SB1570 Eingang) unterstuetzt NUR 88200 Hz — nicht 44100 Hz.
-# Da SAMPLE_RATE = 44100 Hz, faellt audio_io.py automatisch auf MME (Device 1)
-# zurueck. Device 15 wird gesetzt damit der WASAPI-Versuch auf der richtigen
-# Nummer landet (nicht auf dem alten, falschen Device 12).
-# Fuer echten WASAPI-Betrieb muesste Downsampling 88200→44100 implementiert
-# werden (aufwaendiger Umbau, spaeteres TODO).
-INPUT_DEVICE  = 15   # [Windows WASAPI] Eingang (High Definition Audio Device) @ 88200 Hz
-OUTPUT_DEVICE = 10   # [Windows WASAPI] Lautsprecher (High Definition Audio Device)
-USE_WASAPI_EXCLUSIVE = True
+# SB1570 MME direkt (nicht Soundmapper 0/2 — die addieren Windows-Mixer-Latenz).
+# Geraete via "python -c 'import sounddevice as sd; print(sd.query_devices())'"
+# pruefen. WASAPI (Device 15) braucht 88200 Hz — nicht kompatibel mit 44100 Hz.
+INPUT_DEVICE  = 1    # [MME] Eingang (High Definition Audio) = SB1570 Mic-In
+OUTPUT_DEVICE = 3    # [MME] Lautsprecher (High Definition Audio) = SB1570 Line-Out (Ortizan-Box)
+USE_WASAPI_EXCLUSIVE = False
 
-# MME-Fallback-Geraete, falls WASAPI Exclusive nicht verfuegbar ist
-# (Geraet belegt, Treiber verweigert Exclusive-Mode, Samplerate nicht
-# unterstuetzt). audio_io.py setzt USE_WASAPI_EXCLUSIVE dann temporaer
-# auf False und faellt auf diese Geraete zurueck.
+# MME-Fallback (gleiche Geraete — Fallback-Logik in audio_io.py)
 MME_INPUT_DEVICE  = 1
 MME_OUTPUT_DEVICE = 3
 INPUT_CHANNEL = 0
