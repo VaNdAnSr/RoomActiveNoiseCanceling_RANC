@@ -188,10 +188,20 @@ class AudioIO:
             # Fade-in beim Start
             if self._fade_pos < self._fade_samples:
                 chunk = min(self._fade_samples - self._fade_pos, frames)
-                y[:chunk] *= _fade_curve(chunk, fade_in=True)
+                # Bug-fix: vorher _fade_curve(chunk) erzeugte pro Block eine neue
+                # 0→1-Kurve statt einer kontinuierlichen Kurve über _fade_samples.
+                # Ergebnis: Amplitude fiel am Block-Anfang auf 0 zurück → Knistern
+                # alle 11.6 ms (= BLOCK_SIZE/SAMPLE_RATE). Jetzt: nur den Abschnitt
+                # [fade_pos … fade_pos+chunk] der vollen Kurve berechnen.
+                t_start = self._fade_pos / float(self._fade_samples)
+                t_end   = (self._fade_pos + chunk) / float(self._fade_samples)
+                t       = np.linspace(t_start, t_end, chunk, endpoint=False,
+                                      dtype=np.float32)
+                y[:chunk] *= (np.sin(t * (np.pi / 2.0)) ** 2)
+                # y[chunk:] bleibt bei voller Amplitude (Fade abgeschlossen)
                 self._fade_pos += chunk
 
-            # Fade-out beim Stoppen
+            # Fade-out beim Stoppen (ein Block reicht: 11 ms < Ohrwahrnehmung)
             if self._stopping:
                 y *= _fade_curve(frames, fade_in=False)
 
