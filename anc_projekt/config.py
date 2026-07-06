@@ -7,7 +7,7 @@ SAMPLE_RATE = 44100
 # loescht. 64 Samples = 1.45 ms/Block, theoretisches Minimum Round-Trip
 # 2× 1.45 ms ≈ 2.9 ms. Bei Audio-Glitches (Knacken/Aussetzer): 128 als
 # Kompromiss waehlen.
-BLOCK_SIZE = 256   # 64 erzeugt Knistern/Xruns bei MME — 256 ist stabiler
+BLOCK_SIZE = 512   # 256 noch zu klein fuer MME — 512 = 11.6 ms, robuster gegen Callback-Timing
 FILTER_LENGTH = 128
 MU = 0.01
 
@@ -15,7 +15,7 @@ MU = 0.01
 # PortAudio behandelt das als Vorschlag und clippt auf das Geraete-Minimum.
 # MME (aktuell einziger funktionierender Host-API laut Tests) kann real
 # nicht unter ~20-40 ms pro Richtung — fuer <10 ms ist ASIO/WASAPI noetig.
-STREAM_LATENCY = 0.005
+STREAM_LATENCY = 0.1   # MME braucht ~50-100 ms; 5 ms war unrealistisch und erzwang Mini-Puffer → Xruns
 FREQ_LOW = 20
 FREQ_HIGH = 200
 DEVICE_NAME = "ASIO4ALL"
