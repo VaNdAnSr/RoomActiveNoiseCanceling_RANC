@@ -20,12 +20,15 @@ FREQ_LOW = 20
 FREQ_HIGH = 200
 DEVICE_NAME = "ASIO4ALL"
 
-# ── Audio-Geraete (2026-07-05): WASAPI Exclusive statt MME ────────────
-# WASAPI Exclusive lief auf diesem System mit 11-13 ms Latenz (getestet).
-# MME (Geraet 1/3) schafft real nur ~20-40 ms pro Richtung und dient nur
-# noch als automatischer Fallback (siehe audio_io.py).
-INPUT_DEVICE  = 12   # [Windows WASAPI] Eingang (High Definition Audio Device)   — war: 1 (MME)
-OUTPUT_DEVICE = 10   # [Windows WASAPI] Lautsprecher (High Definition Audio Device) — war: 3 (MME)
+# ── Audio-Geraete ─────────────────────────────────────────────────────
+# WASAPI Device 15 (SB1570 Eingang) unterstuetzt NUR 88200 Hz — nicht 44100 Hz.
+# Da SAMPLE_RATE = 44100 Hz, faellt audio_io.py automatisch auf MME (Device 1)
+# zurueck. Device 15 wird gesetzt damit der WASAPI-Versuch auf der richtigen
+# Nummer landet (nicht auf dem alten, falschen Device 12).
+# Fuer echten WASAPI-Betrieb muesste Downsampling 88200→44100 implementiert
+# werden (aufwaendiger Umbau, spaeteres TODO).
+INPUT_DEVICE  = 15   # [Windows WASAPI] Eingang (High Definition Audio Device) @ 88200 Hz
+OUTPUT_DEVICE = 10   # [Windows WASAPI] Lautsprecher (High Definition Audio Device)
 USE_WASAPI_EXCLUSIVE = True
 
 # MME-Fallback-Geraete, falls WASAPI Exclusive nicht verfuegbar ist
