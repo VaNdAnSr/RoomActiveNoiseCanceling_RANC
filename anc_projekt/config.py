@@ -7,7 +7,7 @@ SAMPLE_RATE = 44100
 # loescht. 64 Samples = 1.45 ms/Block, theoretisches Minimum Round-Trip
 # 2× 1.45 ms ≈ 2.9 ms. Bei Audio-Glitches (Knacken/Aussetzer): 128 als
 # Kompromiss waehlen.
-BLOCK_SIZE = 64
+BLOCK_SIZE = 256   # 64 erzeugt Knistern/Xruns bei MME — 256 ist stabiler
 FILTER_LENGTH = 128
 MU = 0.01
 
