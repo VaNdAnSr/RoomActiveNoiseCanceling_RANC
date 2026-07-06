@@ -1,4 +1,5 @@
 import json
+import os
 import threading
 import time
 from datetime import datetime
@@ -46,6 +47,7 @@ def _duplex_sweep(device_index, output_device, sweep, sr):
         blocksize=config.BLOCK_SIZE,
         dtype="float32",
         channels=(1, 1),
+        latency=config.STREAM_LATENCY,   # Bug-fix: ohne latency öffnet MME mit Mini-Puffer → Xruns
         callback=callback,
     ):
         completed = done_event.wait(timeout=duration + 3.0)
@@ -85,7 +87,8 @@ def _split_sweep(device_index, output_device, sweep, sr):
             rec_done.set()
 
     stream = sd.InputStream(device=device_index, channels=1, samplerate=sr,
-                            dtype="float32", callback=_in_cb)
+                            dtype="float32", blocksize=config.BLOCK_SIZE,  # Bug-fix: konsistente Blockgröße
+                            latency=config.STREAM_LATENCY, callback=_in_cb)
     stream.start()
     try:
         time.sleep(0.3)  # Aufnahme sicher angelaufen, bevor der Sweep startet
@@ -165,19 +168,39 @@ def run_calibration(device_index, status_callback=None, output_device=None):
     recorded = np.nan_to_num(recorded, nan=0.0, posinf=0.0, neginf=0.0)
 
     # ── Kreuzkorrelation: Laufzeit + Ausrichtung ────────────────────────────
-    _log("Berechne Raumimpulsantwort...")
-    ref_len = min(len(sweep), 4096)
-    corr = np.correlate(recorded, sweep[:ref_len], mode="valid")
+    _log("Berechne Raumimpulsantwort (FFT-Korrelation)...")
+
+    # Referenz: Fade-in (50 ms = 2205 Samples) ueberspringen — Near-Zero-Samples
+    # am Anfang des Sweeps verwirren die Korrelation (falsches delay_idx).
+    # Bug-fix: vorher sweep[:4096] → 2205 Samples Fade-In im Referenzsignal
+    #          → Cross-Korrelation findet Peak an falscher Position.
+    # Jetzt:  sweep[fade_n : fade_n+8192] = erster echter Signalbereich.
+    fade_n  = int(sr * 0.05)          # 50 ms Fade-In = 2205 Samples
+    ref_end = min(len(sweep) - fade_n, fade_n + 8192)
+    ref     = sweep[fade_n:ref_end]   # 8192 Samples echtes Sweep-Signal
+
+    # Bug-fix: np.correlate ist O(N*M) brute-force → ~900M Ops fuer 5-s-Signal
+    # → haengt mehrere Sekunden. signal.correlate(method='fft') = O(N log N) → <1 ms.
+    corr = signal.correlate(recorded, ref, mode="valid", method="fft")
     corr = np.nan_to_num(corr, nan=0.0, posinf=0.0, neginf=0.0)
 
-    # Suchfenster: Duplex = akustische Laufzeit (max 0.5 s);
-    # Fallback = zusaetzlich Stream-Start-Versatz (max ~1.5 s)
-    search_s = 0.5 if duplex_ok else 1.5
-    search_max = min(int(sr * search_s), len(corr))
+    # Suchfenster:
+    # Duplex-Modus:  akustische Laufzeit + MME-Treiber-Latenz → bis 1.0 s
+    #               (vorher 0.5 s, zu eng fuer hohe STREAM_LATENCY)
+    # Fallback-Modus: zusaetzlich Stream-Start-Versatz → bis 1.5 s
+    # +fade_n weil corr[i] auf sweep[fade_n] zeigt, nicht sweep[0]
+    search_s   = 1.0 if duplex_ok else 1.5
+    search_max = min(int(sr * search_s) + fade_n, len(corr))
     if search_max > 1:
-        delay_idx = int(np.argmax(np.abs(corr[:search_max])))
+        delay_idx_corr = int(np.argmax(np.abs(corr[:search_max])))
     else:
-        delay_idx = 0
+        delay_idx_corr = fade_n
+
+    # corr[i] = Match wo recorded[i] ≈ sweep[fade_n].
+    # Tatsaechlicher Sweep-Start (sample 0) in recorded: delay_idx_corr - fade_n.
+    delay_idx = max(0, delay_idx_corr - fade_n)
+    _log(f"Korrelations-Peak bei Sample {delay_idx_corr} → Sweep-Start bei {delay_idx} "
+         f"({delay_idx / sr * 1000:.1f} ms)")
 
     # Aufnahme auf den Sweep-Anfang ausrichten — Pegel/SNR nur ueber dem
     # tatsaechlichen Sweep-Abschnitt berechnen (im Fallback-Modus enthaelt
@@ -197,7 +220,10 @@ def run_calibration(device_index, status_callback=None, output_device=None):
         )
 
     # ── SNR pruefen: Aufnahme vs Rauschboden ────────────────────────────────
+    rms_rec_dbfs = round(20.0 * np.log10(max(rms_rec, 1e-10)), 1)
     snr_db = round(float(20.0 * np.log10(max(rms_rec / (noise_rms + 1e-10), 1e-10))), 1)
+    _log(f"SNR: {snr_db:.1f} dB  "
+         f"(Sweep-RMS={rms_rec_dbfs:.1f} dBFS, Rauschboden={noise_dbfs:.1f} dBFS)")
     quality_ok = bool(snr_db >= 6.0)   # mindestens 6 dB Nutzpegel ueber Rauschen
     if not quality_ok:
         _log(
@@ -210,7 +236,10 @@ def run_calibration(device_index, status_callback=None, output_device=None):
     # Energie erst AB dem Delay-Peak aufsummieren — der stille Vorlauf
     # verfaelschte idx_90 sonst nach oben.
     h = corr / (np.max(np.abs(corr)) + 1e-9)
-    h_seg = h[delay_idx: delay_idx + int(sr * 0.25)]
+    # Bug-fix: h muss ab dem Korrelations-Peak (delay_idx_corr) segmentiert
+    # werden, nicht ab delay_idx — delay_idx ist der Sweep-Start in `recorded`,
+    # delay_idx_corr ist der Peak-Index in `corr`.
+    h_seg = h[delay_idx_corr: delay_idx_corr + int(sr * 0.25)]
     energy = np.cumsum(h_seg ** 2)
     if len(energy) > 0 and energy[-1] > 0:
         idx_90 = int(np.searchsorted(energy, 0.9 * energy[-1]))
@@ -220,7 +249,9 @@ def run_calibration(device_index, status_callback=None, output_device=None):
 
     # ── Sekundaerpfad-Delay (Lautsprecher → Mikrofon) ───────────────────────
     if duplex_ok:
-        secondary_path_delay = max(1, min(delay_idx, 2000))
+        # Bug-fix: vorher max 2000 Samples = 45 ms — zu klein fuer MME-Latenz
+        # (STREAM_LATENCY=100 ms + Akustik). Neues Maximum: 8820 Samples = 200 ms.
+        secondary_path_delay = max(1, min(delay_idx, 8820))
         _log(f"Sekundaerpfad-Delay: {secondary_path_delay} Samples "
              f"({secondary_path_delay / sr * 1000:.1f} ms)")
     else:
@@ -250,12 +281,17 @@ def run_calibration(device_index, status_callback=None, output_device=None):
         "measured_at": datetime.now().isoformat(timespec="seconds"),
     }
 
-    with open(config.CALIBRATION_FILE, "w", encoding="utf-8") as f:
+    # Atomarer Schreibvorgang: erst in Temp-Datei, dann umbenennen.
+    # Verhindert korrupte calibration.json bei Prozessabbruch mitten im json.dump().
+    _cal_tmp = config.CALIBRATION_FILE + ".tmp"
+    with open(_cal_tmp, "w", encoding="utf-8") as f:
         json.dump(result, f, indent=2)
+    os.replace(_cal_tmp, config.CALIBRATION_FILE)
 
     _log(
         f"Fertig: Filterlaenge={suggested_length}, mu={suggested_mu}, "
-        f"Raumverstaerkung={room_gain:.3f}, SNR={snr_db:.1f} dB"
+        f"Raumverstaerkung={room_gain:.3f}, SNR={snr_db:.1f} dB "
+        f"({'OK' if quality_ok else 'zu schwach — Mikro naeher an Box!'})"
     )
     return result
 
