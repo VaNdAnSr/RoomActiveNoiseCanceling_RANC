@@ -196,7 +196,8 @@ def main():
 
     rows   = []
     header = ["t_s", "rms_dbfs", "peak_dbfs", "bp_rms_dbfs",
-              "gate", "clf_label", "clf_conf", "gate_thr_dbfs"]
+              "gate", "clf_label", "clf_conf", "gate_thr_dbfs",
+              "dom_freq_hz", "dom_freq_dbfs"]  # Echtzeit-Spektrum (20-500 Hz)
 
     start_time = time.time()
     last_log   = start_time
@@ -206,8 +207,8 @@ def main():
         with sd.InputStream(device=device, channels=1, samplerate=rate,
                             blocksize=config.BLOCK_SIZE, callback=callback):
 
-            print(f"{'Zeit':>6} | {'dBFS':>7} | {'Peak':>7} | {'BP':>7} | Gate    | Klassifikator")
-            print("-" * 70)
+            print(f"{'Zeit':>6} | {'dBFS':>7} | {'Peak':>7} | {'BP':>7} | Gate    | Klassifikator       | Dom.Freq")
+            print("-" * 84)
 
             while True:
                 now     = time.time()
@@ -247,13 +248,33 @@ def main():
                         except Exception:
                             clf_label = "ERR"
 
+                    # ── Echtzeit-Spektrum: dominante Frequenz 20-500 Hz ──────────
+                    # Hilft Buzzing/Brumm zu identifizieren (50/60 Hz Erdschleife,
+                    # Nachbarsbass, Trittschall-Grundfrequenz).
+                    # rfft auf dem 1-s-Fenster → Frequenzaufloesung 1 Hz.
+                    dom_freq_hz   = 0.0
+                    dom_freq_dbfs = -999.0
+                    if len(win) >= rate:
+                        fft_win  = win[:rate]  # genau 1 Sekunde fuer 1-Hz-Aufloesung
+                        mag      = np.abs(np.fft.rfft(fft_win))
+                        freqs    = np.fft.rfftfreq(len(fft_win), d=1.0 / rate)
+                        mask     = (freqs >= 20) & (freqs <= 500)
+                        if mask.any():
+                            mag_m        = mag[mask]
+                            dom_idx      = int(np.argmax(mag_m))
+                            dom_freq_hz  = float(freqs[mask][dom_idx])
+                            dom_amp      = mag_m[dom_idx] / len(fft_win) * 2  # einseitiges Spektrum
+                            dom_freq_dbfs = float(20.0 * np.log10(max(dom_amp, 1e-10)))
+
                     row = [f"{elapsed:.1f}", f"{dbfs:.1f}", f"{peak_dbfs:.1f}",
                            f"{bp_dbfs:.1f}", "AUF" if gate_open else "ZU",
-                           clf_label, f"{clf_conf:.2f}", f"{gate_thr:.1f}"]
+                           clf_label, f"{clf_conf:.2f}", f"{gate_thr:.1f}",
+                           f"{dom_freq_hz:.1f}", f"{dom_freq_dbfs:.1f}"]
                     rows.append(row)
 
                     gs = "✓ AUF" if gate_open else "· ZU"
-                    print(f"{elapsed:5.1f}s | {dbfs:7.1f} | {peak_dbfs:7.1f} | {bp_dbfs:7.1f} | {gs} | {clf_label} ({clf_conf:.0%})")
+                    freq_str = f"{dom_freq_hz:.0f}Hz" if dom_freq_hz > 0 else "---"
+                    print(f"{elapsed:5.1f}s | {dbfs:7.1f} | {peak_dbfs:7.1f} | {bp_dbfs:7.1f} | {gs} | {clf_label} ({clf_conf:.0%}) | {freq_str}")
                     last_log = now
 
                 time.sleep(0.02)
@@ -305,6 +326,18 @@ def main():
             "gate_open_pct":  round(100 * gate_n / len(rows)),
             "classifier":     dict(lcounts),
         }
+        # Dominante Frequenzen aggregieren: welche Frequenz tritt am häufigsten auf?
+        freq_v = [float(r[8]) for r in rows if float(r[8]) > 0]
+        if freq_v:
+            # Top-5 häufigste Frequenzen (auf 5 Hz gerundet, Buzzing-Diagnose)
+            from collections import Counter
+            freq_rounded = [round(f / 5) * 5 for f in freq_v]
+            top_freqs = Counter(freq_rounded).most_common(5)
+            metadata["results"]["dom_freq_top5_hz"] = [
+                {"freq_hz": f, "count": c, "pct": round(100 * c / len(freq_v))}
+                for f, c in top_freqs
+            ]
+            metadata["results"]["dom_freq_median_hz"] = round(float(np.median(freq_v)), 1)
 
     with open(base + ".json", "w", encoding="utf-8") as f:
         json.dump(metadata, f, indent=2, ensure_ascii=False)
@@ -336,9 +369,31 @@ def main():
             f"  BP   : min={r.get('bp_min_dbfs','?')} / max={r.get('bp_max_dbfs','?')} / median={r.get('bp_median_dbfs','?')} dBFS",
             f"  Gate : {r.get('gate_open_sec',0)}/{r.get('samples',0)} Sek. offen ({r.get('gate_open_pct',0)}%)",
             "",
+            "=== Dominante Frequenz 20-500 Hz (Buzzing-Diagnose) ===",
+        ]
+        top_freqs_txt = r.get("dom_freq_top5_hz", [])
+        if top_freqs_txt:
+            lines.append(f"  Median: {r.get('dom_freq_median_hz','?')} Hz")
+            for entry in top_freqs_txt:
+                hz  = entry['freq_hz']
+                pct = entry['pct']
+                hint = ""
+                if abs(hz - 50) <= 5:
+                    hint = " <- 50 Hz Netzbrumm (Erdschleife?)"
+                elif abs(hz - 60) <= 5:
+                    hint = " <- 60 Hz Netzbrumm (Erdschleife?)"
+                elif 20 <= hz <= 80:
+                    hint = " <- Tiefbass / Trittschall"
+                elif 80 <= hz <= 200:
+                    hint = " <- Nachbarsbass / Maschinenlaerm"
+                lines.append(f"  {hz:>5.0f} Hz: {pct}% der Sekunden{hint}")
+        else:
+            lines.append("  Keine Frequenzdaten (Signal zu schwach oder Stille)")
+        lines += [
+            "",
             "=== Klassifikator ===",
         ]
-        for lbl, cnt in sorted(r.get("classifier",{}).items(), key=lambda x: -x[1]):
+        for lbl, cnt in sorted(r.get("classifier", {}).items(), key=lambda x: -x[1]):
             lines.append(f"  {lbl}: {cnt}x ({100*cnt//r.get('samples',1)}%)")
 
         summary = "\n".join(lines)
