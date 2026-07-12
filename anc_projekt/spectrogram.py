@@ -1,0 +1,317 @@
+"""Echtzeit-Spektrogramm fuer RANC — Vor/Nach-Vergleich (Erweiterung #1).
+
+Separates Fenster (eigener Daemon-Thread, eigene tk.Tk-Root) neben dem
+FreeSimpleGUI-Hauptfenster. ZWEI Panels, 20-500 Hz, letzte 30 s, scrollend:
+  links  "Eingang  [Mikrofon]": x_block  — was an Stoerschall ankommt
+  rechts "Ausgang  [Box]":      y_block  — Anti-Signal, das RANC ausgibt
+GEMEINSAME dB-Farbskala (identisches vmin/vmax, eine Colorbar) fuer
+fairen Vergleich.
+
+Lesart: Eine helle Linie LINKS, die RECHTS auf gleicher Frequenz ebenfalls
+hell ist, bedeutet: RANC hat die Frequenz erfasst und arbeitet aktiv
+dagegen (das Anti-Signal ENTHAELT die Zielfrequenz, invertierte Phase ist
+im Betragsspektrum unsichtbar). Rechts dunkel = Gate zu / ausserhalb
+ANC-Band / nicht konvergiert.
+
+Thread-Modell:
+  sounddevice-Thread
+      -> feed(x_block):        Eingang in vorallokierten Puffer kopieren,
+                               fertiges Segment wird nur GEPARKT.
+      -> feed_output(y_block): Ausgang akkumulieren; wenn HOP voll, EIN
+                               put_nowait() mit dem PAAR (in, out).
+                               Nie blockierend — volle Queue verwirft das
+                               Paar (beide Panels verlieren dieselbe
+                               Zeitscheibe, nie nur eines).
+  Plot-Thread (daemon)
+      -> eigene tk.Tk-Root + FigureCanvasTkAgg; root.after()-Loop
+         drainiert die Queue, berechnet je Paar ZWEI FFT-Spalten,
+         scrollt beide Z-Arrays in-place, EIN draw_idle() pro Tick.
+
+WICHTIG:
+- feed() MUSS im Audio-Callback VOR feed_output() aufgerufen werden
+  (main.py tut das; feed_output schnuert das Paar).
+- KEIN pyplot (matplotlib.pyplot) in dieser Datei. pyplot haelt globalen
+  Zustand (Gcf) und ist nicht threadsicher — der Visualizer nutzt pyplot
+  bereits in einem eigenen Thread. Hier ausschliesslich die OO-API.
+"""
+
+import queue
+import threading
+import tkinter as tk
+
+import numpy as np
+from matplotlib.figure import Figure
+from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+
+import config
+
+# ── Parameter ─────────────────────────────────────────────────────────
+FREQ_MIN = 20.0          # Hz, untere Anzeigegrenze
+FREQ_MAX = 500.0         # Hz, obere Anzeigegrenze (Trittschall + Brummen)
+TIME_SPAN_S = 30.0       # Sekunden Historie
+
+BLOCKS_PER_COLUMN = 10   # Buendelung: 10 Audio-Bloecke -> 1 Spalte
+HOP = BLOCKS_PER_COLUMN * config.BLOCK_SIZE          # 5120 Samples ~ 116 ms
+HOP_S = HOP / config.SAMPLE_RATE
+N_COLS = int(round(TIME_SPAN_S / HOP_S))             # ~258 Spalten
+
+# FFT_N > HOP -> ueberlappende Fenster, kein Sample faellt in eine Luecke.
+FFT_N = 8192
+
+# GEMEINSAME Farbskala fuer BEIDE Panels — nie pro Panel autoskalieren!
+DB_MIN, DB_MAX = -90.0, -20.0   # dBFS (plasma)
+UPDATE_MS = 100                  # Tk-after-Intervall des Plot-Threads
+QUEUE_MAX = 32                   # ~3.7 s Puffer; danach werden Paare verworfen
+
+# Farben passend zum bestehenden Visualizer
+_BG_FIG = "#1a1a2e"
+_BG_AX = "#16213e"
+
+# Platzhalter fuer den (harmlosen) Randfall, dass feed_output() ein Segment
+# fertigstellt, bevor feed() je eines geliefert hat (Fenster mid-Stream
+# geoeffnet). Wird nur gelesen, nie beschrieben -> darf geteilt werden.
+_SILENCE = np.zeros(HOP, dtype=np.float32)
+
+
+class SpectrogramWindow:
+    """Scrollendes Vor/Nach-Spektrogramm (2 Panels) in eigenem Fenster/Thread."""
+
+    def __init__(self):
+        self._q = queue.Queue(maxsize=QUEUE_MAX)
+        # Vorallokierte Sammel-Puffer (kein np.concatenate im Callback).
+        # Nur der Audio-Thread schreibt hier.
+        self._acc_in = np.zeros(HOP, dtype=np.float32)
+        self._acc_out = np.zeros(HOP, dtype=np.float32)
+        self._in_idx = 0
+        self._out_idx = 0
+        self._in_ready = None    # geparktes Eingangs-Segment (wartet aufs Paar)
+        self._running = False
+        self._thread = None
+        self._reset_evt = threading.Event()
+
+    # ── Producer-Seite: laeuft im sounddevice-Thread ──────────────────
+    @staticmethod
+    def _accumulate(acc, idx, block):
+        """block ab idx in acc schreiben. -> (neuer_idx, fertiges_segment|None).
+
+        Kosten: ein Slice-Copy; beim Umbruch zusaetzlich ein acc.copy()
+        (Pflicht — acc wird sofort weiter beschrieben). Mikrosekunden.
+        """
+        n = len(block)
+        end = idx + n
+        if end < HOP:
+            acc[idx:end] = block
+            return end, None
+        take = HOP - idx
+        acc[idx:] = block[:take]
+        seg = acc.copy()
+        rest = n - take
+        acc[:rest] = block[take:]
+        return rest, seg
+
+    def feed(self, block):
+        """Eingangssignal (x_block). NIE blockierend, KEIN FFT, KEIN Enqueue —
+        das fertige Segment wird geparkt, bis feed_output() das Paar schnuert."""
+        if not self._running:
+            return
+        block = np.asarray(block, dtype=np.float32)
+        if len(block) > HOP:                 # defensiv; bei BLOCK_SIZE<=HOP nie
+            block = block[-HOP:]
+        self._in_idx, seg = self._accumulate(self._acc_in, self._in_idx, block)
+        if seg is not None:
+            self._in_ready = seg
+
+    def feed_output(self, block):
+        """Anti-Signal (y_block). Schnuert das Paar (in, out) und enqueued es
+        ATOMAR — beide Panels bekommen garantiert denselben Zeitabschnitt.
+        Muss im Callback NACH feed() aufgerufen werden."""
+        if not self._running:
+            return
+        block = np.asarray(block, dtype=np.float32)
+        if len(block) > HOP:
+            block = block[-HOP:]
+        self._out_idx, seg = self._accumulate(self._acc_out, self._out_idx, block)
+        if seg is not None:
+            xin = self._in_ready if self._in_ready is not None else _SILENCE
+            self._in_ready = None
+            try:
+                self._q.put_nowait((xin, seg))
+            except queue.Full:
+                pass                         # Paar verwerfen — nie blockieren
+
+    # ── Steuerung: laeuft im GUI-Main-Thread ──────────────────────────
+    def start(self):
+        """Fenster oeffnen (idempotent — laeuft es schon, passiert nichts)."""
+        if self._running:
+            return
+        self._running = True
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def stop(self):
+        """Fenster schliessen. Nur Flag setzen — die Tk-Root darf
+        ausschliesslich vom Plot-Thread selbst zerstoert werden."""
+        self._running = False
+
+    def reset(self):
+        """BEIDE Anzeigen leeren (z.B. bei neuem START). Threadsicher."""
+        self._reset_evt.set()
+
+    # ── Consumer-Seite: eigener Daemon-Thread ─────────────────────────
+    def _run(self):
+        # Frequenzachse / Maske
+        freqs = np.fft.rfftfreq(FFT_N, d=1.0 / config.SAMPLE_RATE)
+        mask = (freqs >= FREQ_MIN) & (freqs <= FREQ_MAX)
+        f_bins = freqs[mask]
+        n_freq = len(f_bins)
+        df = f_bins[1] - f_bins[0]
+
+        self._win = np.hanning(FFT_N)
+        self._win_scale = np.sum(self._win) / 2.0   # Hann-Amplitudenkorrektur
+        self._mask = mask
+        self._ring_in = np.zeros(FFT_N, dtype=np.float32)
+        self._ring_out = np.zeros(FFT_N, dtype=np.float32)
+        self._Z_in = np.full((n_freq, N_COLS), DB_MIN)
+        self._Z_out = np.full((n_freq, N_COLS), DB_MIN)
+
+        # Kanten-Arrays fuer shading="flat": jeweils N+1 Kanten
+        x_edges = np.linspace(-N_COLS * HOP_S, 0.0, N_COLS + 1)
+        y_edges = np.concatenate([f_bins - df / 2.0, [f_bins[-1] + df / 2.0]])
+
+        # ── Tk + Figure (alles NUR in diesem Thread anfassen!) ────────
+        self._root = tk.Tk()
+        self._root.title("RANC — Spektrogramm Vor/Nach 20–500 Hz (30 s)")
+        self._root.configure(bg=_BG_FIG)
+        self._root.protocol("WM_DELETE_WINDOW", self._on_close)
+
+        # constrained_layout statt tight_layout: tight_layout kann keine
+        # Colorbar, die an MEHRERE Achsen gebunden ist.
+        fig = Figure(figsize=(12.5, 4.6), dpi=100, facecolor=_BG_FIG,
+                     constrained_layout=True)
+        ax_in = fig.add_subplot(1, 2, 1)
+        ax_out = fig.add_subplot(1, 2, 2, sharey=ax_in)
+
+        def _style(ax, title):
+            ax.set_facecolor(_BG_AX)
+            ax.set_xlabel("Zeit (s)", color="white")
+            # Font-Fallback fuer die Emoji-Glyphen (Windows: Segoe UI Emoji).
+            # Rendert matplotlib ein Tofu-Kaestchen, Emoji einfach weglassen.
+            ax.set_title(title, color="white",
+                         fontfamily=["DejaVu Sans", "Segoe UI Emoji"])
+            ax.tick_params(colors="white")
+            for spine in ax.spines.values():
+                spine.set_edgecolor("#444")
+            ax.set_xlim(-TIME_SPAN_S, 0)
+            ax.set_ylim(FREQ_MIN, FREQ_MAX)
+            ax.set_xticks([-30, -20, -10, 0])
+            ax.set_xticklabels(["-30 s", "-20 s", "-10 s", "jetzt"])
+            # Referenzlinien: 50-Hz-Netzbrummen + ANC-Arbeitsband (beide Panels,
+            # sonst hinkt der optische Vergleich)
+            ax.axhline(50, color="#00e8e8", lw=0.7, ls="--", alpha=0.6)
+            ax.axhline(config.FREQ_LOW, color="#00e872", lw=0.7, ls="--", alpha=0.5)
+            ax.axhline(config.FREQ_HIGH, color="#00e872", lw=0.7, ls="--", alpha=0.5)
+
+        _style(ax_in, "Eingang \U0001F3A4")    # Mikrofon-Emoji
+        _style(ax_out, "Ausgang \U0001F50A")   # Lautsprecher-Emoji
+        ax_in.set_ylabel("Frequenz (Hz)", color="white")
+        ax_out.tick_params(labelleft=False)    # geteilte Y-Achse, Labels nur links
+        ax_in.text(-TIME_SPAN_S + 0.3, 54, "50 Hz Netz", color="#00e8e8",
+                   fontsize=7, alpha=0.8)
+        ax_in.text(-TIME_SPAN_S + 0.3, config.FREQ_HIGH + 8,
+                   "ANC-Band %s-%s Hz" % (config.FREQ_LOW, config.FREQ_HIGH),
+                   color="#00e872", fontsize=7, alpha=0.7)
+
+        # QuadMeshes EINMAL erzeugen, danach nur noch set_array() (Performance!).
+        # GEMEINSAME Farbskala: identisches vmin/vmax fuer beide Panels.
+        self._quad_in = ax_in.pcolormesh(
+            x_edges, y_edges, self._Z_in,
+            cmap="plasma", vmin=DB_MIN, vmax=DB_MAX, shading="flat")
+        self._quad_out = ax_out.pcolormesh(
+            x_edges, y_edges, self._Z_out,
+            cmap="plasma", vmin=DB_MIN, vmax=DB_MAX, shading="flat")
+
+        # EINE Colorbar fuer BEIDE Achsen -- gemeinsame Skala explizit machen.
+        cbar = fig.colorbar(self._quad_out, ax=[ax_in, ax_out], pad=0.015)
+        cbar.set_label("Pegel (dBFS)", color="white")
+        cbar.ax.tick_params(colors="white")
+        cbar.outline.set_edgecolor("#444")
+
+        self._canvas = FigureCanvasTkAgg(fig, master=self._root)
+        self._canvas.get_tk_widget().pack(fill=tk.BOTH, expand=True)
+        self._canvas.draw()
+
+        # Layout nach erstem Draw einfrieren: constrained_layout wuerde
+        # sonst bei JEDEM draw_idle (alle 100 ms) neu rechnen -- unnoetige CPU.
+        try:
+            fig.set_layout_engine("none")          # matplotlib >= 3.6
+        except AttributeError:
+            fig.set_constrained_layout(False)      # aeltere Versionen
+
+        self._root.after(UPDATE_MS, self._tick)
+        self._root.mainloop()           # blockiert bis _on_close/stop
+        self._running = False
+
+    def _on_close(self):
+        """WM_DELETE_WINDOW -- laeuft im Plot-Thread, darf destroy() rufen."""
+        self._running = False
+        try:
+            self._root.destroy()
+        except tk.TclError:
+            pass
+
+    def _column(self, ring):
+        """Eine Spektrogramm-Spalte aus dem uebergebenen Ring berechnen."""
+        spec = np.abs(np.fft.rfft(ring * self._win))[self._mask]
+        with np.errstate(divide="ignore"):
+            db = 20.0 * np.log10(spec / self._win_scale + 1e-12)
+        return np.clip(db, DB_MIN, DB_MAX)
+
+    def _tick(self):
+        """after()-Loop im Plot-Thread: Queue drainieren, BEIDE Z scrollen,
+        EIN draw_idle() -- egal wie viele Paare drainiert wurden."""
+        if not self._running:
+            try:
+                self._root.destroy()    # stop() wurde von aussen gerufen
+            except tk.TclError:
+                pass
+            return
+
+        if self._reset_evt.is_set():
+            self._reset_evt.clear()
+            self._Z_in[:] = DB_MIN
+            self._Z_out[:] = DB_MIN
+            self._ring_in[:] = 0.0
+            self._ring_out[:] = 0.0
+            while True:                 # Queue leeren
+                try:
+                    self._q.get_nowait()
+                except queue.Empty:
+                    break
+            self._quad_in.set_array(self._Z_in.ravel())
+            self._quad_out.set_array(self._Z_out.ravel())
+            self._canvas.draw_idle()
+
+        updated = False
+        while True:
+            try:
+                chunk_in, chunk_out = self._q.get_nowait()   # Paar, je HOP Samples
+            except queue.Empty:
+                break
+            # Beide Ring-Buffer in-place scrollen (ueberlappende FFT-Fenster)
+            self._ring_in[:-HOP] = self._ring_in[HOP:]
+            self._ring_in[-HOP:] = chunk_in
+            self._ring_out[:-HOP] = self._ring_out[HOP:]
+            self._ring_out[-HOP:] = chunk_out
+            # Beide Spektrogramm-Matrizen in-place nach links scrollen
+            self._Z_in[:, :-1] = self._Z_in[:, 1:]
+            self._Z_in[:, -1] = self._column(self._ring_in)
+            self._Z_out[:, :-1] = self._Z_out[:, 1:]
+            self._Z_out[:, -1] = self._column(self._ring_out)
+            updated = True
+
+        if updated:
+            self._quad_in.set_array(self._Z_in.ravel())
+            self._quad_out.set_array(self._Z_out.ravel())
+            self._canvas.draw_idle()
+
+        self._root.after(UPDATE_MS, self._tick)

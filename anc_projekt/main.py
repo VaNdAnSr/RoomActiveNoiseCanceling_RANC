@@ -24,6 +24,7 @@ from audio_io import AudioIO, list_devices, find_device, list_input_devices, lis
 from anc_engine import FxLMSFilter
 from calibration import run_calibration, load_calibration
 from visualizer import Visualizer
+from spectrogram import SpectrogramWindow
 from pattern_db import PatternDB
 from pattern_learner import PatternLearner
 import noise_classifier as nc
@@ -32,6 +33,7 @@ import noise_classifier as nc
 audio_io: AudioIO = None
 anc_filter: FxLMSFilter = None
 visualizer: Visualizer = None
+spectrogram: SpectrogramWindow = None
 pattern_db: PatternDB = None
 pattern_learner: PatternLearner = None
 _trittschall_count = 0
@@ -145,7 +147,7 @@ def device_index_from_selection(selection):
 
 # ── Audio callback ────────────────────────────────────────────────────────────
 def audio_callback(x_block):
-    global anc_filter, visualizer, pattern_learner, _trittschall_count, _prev_rms
+    global anc_filter, visualizer, spectrogram, pattern_learner, _trittschall_count, _prev_rms
     global _current_input_rms, _mic_gain
     if anc_filter is None:
         return np.zeros(len(x_block), dtype=np.float32)
@@ -173,6 +175,13 @@ def audio_callback(x_block):
         status = anc_filter.get_status()
         lat = audio_io.latency_ms if audio_io else 0.0
         visualizer.update_data(x_block, y, lat, status["attenuation_db"])
+
+    # Spektrogramm fuettern — feed()/feed_output() blockieren nie, kein FFT hier.
+    # Reihenfolge wichtig: feed(x) VOR feed_output(y) — feed_output schnuert
+    # das (Eingang, Ausgang)-Paar und enqueued es atomar.
+    if spectrogram is not None:
+        spectrogram.feed(x_block)
+        spectrogram.feed_output(y)
 
     return y.astype(np.float32)
 
@@ -322,6 +331,9 @@ def make_layout(input_list, output_list,
         [sg.Button("Spektrum-Fenster", key="Spektrum-Fenster oeffnen", size=(17, 1),
                    button_color=(_TEXT, _MUTE), font=FH, border_width=0,
                    pad=((4, 4), (0, 6))),
+         sg.Button("Spektrogramm", key="Spektrogramm oeffnen", size=(13, 1),
+                   button_color=(_TEXT, _MUTE), font=FH, border_width=0,
+                   pad=((0, 4), (0, 6))),
          sg.Button("Muster verwalten", key="Muster verwalten", size=(16, 1),
                    button_color=(_TEXT, _MUTE), font=FH, border_width=0,
                    pad=((0, 0), (0, 6)))],
@@ -450,7 +462,7 @@ def _redraw_graph(window):
 
 # ── Main ──────────────────────────────────────────────────────────────────────
 def main():
-    global audio_io, anc_filter, visualizer, pattern_db, pattern_learner
+    global audio_io, anc_filter, visualizer, spectrogram, pattern_db, pattern_learner
     global _trittschall_count, _log_timer_active, _meter_timer_active, _db_history, _rms_history
     global _rec_buffer, _rec_busy, _mic_gain, _mic_check_active, _gate_dbfs
 
@@ -580,6 +592,8 @@ def main():
                 _trittschall_count = 0
                 _db_history.clear()
                 _rms_history.clear()
+                if spectrogram is not None:          # NEU: Anzeige leeren
+                    spectrogram.reset()
 
                 audio_io = AudioIO(input_device=in_idx, output_device=out_idx,
                                    process_callback=audio_callback)
@@ -923,6 +937,12 @@ def main():
                 visualizer = Visualizer()
             visualizer.start()
 
+        # ── SPEKTROGRAMM ──────────────────────────────────────────────────────
+        elif event == "Spektrogramm oeffnen":
+            if spectrogram is None:
+                spectrogram = SpectrogramWindow()
+            spectrogram.start()     # idempotent — laeuft es, passiert nichts
+
         # ── MUSTER VERWALTEN ──────────────────────────────────────────────────
         elif event == "Muster verwalten":
             if pattern_db is None:
@@ -1004,6 +1024,8 @@ def main():
             anc_filter.stop()
         if visualizer:
             visualizer.stop()
+        if spectrogram:
+            spectrogram.stop()
         if pattern_db:
             pattern_db.close()
     except Exception:
