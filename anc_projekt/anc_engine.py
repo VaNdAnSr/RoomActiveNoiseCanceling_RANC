@@ -6,6 +6,86 @@ from scipy import signal
 import config
 
 
+class NotchBank:
+    """
+    Bis zu MAX_NOTCHES schmale IIR-Notch-Filter (scipy.signal.iirnotch, Q=30),
+    als EIN sosfilt-Stack angewendet. Erweiterung #2: klickbares Spektrogramm.
+
+    Einsatzort: VOR dem FxLMSFilter (Vorfilterung in audio_callback).
+    Ein Notch daempft die Frequenz nicht staerker — er nimmt sie aus der
+    ANC-Verarbeitung HERAUS: fuer elektrisch eingestreutes Netzbrummen und
+    fuer Frequenzen, bei denen die Systemlatenz das Anti-Signal phasenfalsch
+    macht (Verstaerkung statt Loeschung).
+
+    Thread-Modell (lock-frei):
+      - set_freqs()/reset_state(): GUI-/Plot-Thread. Baut [sos, zi] komplett
+        NEU und tauscht mit EINEM Referenz-Assignment (GIL-atomar).
+      - process(): Audio-Thread. Greift die Slot-Referenz einmal pro Block,
+        schreibt zi in DENSELBEN Slot zurueck. Wird der Slot zwischenzeitlich
+        ersetzt, landet das zi-Write im verwaisten alten Slot — harmlos.
+    """
+
+    MAX_NOTCHES = 3
+    Q = 30.0   # BW = f0/Q -> bei 50 Hz ~1.7 Hz; 45/55 Hz bleiben unberuehrt
+
+    def __init__(self, sample_rate=None):
+        self.sample_rate = (sample_rate if sample_rate is not None
+                            else config.SAMPLE_RATE)
+        self._freqs = []    # nur GUI-/Plot-Thread schreibt
+        self._slot = None   # [sos (n,6), zi (n,2)] oder None
+
+    @property
+    def freqs(self):
+        return list(self._freqs)
+
+    def set_freqs(self, freqs):
+        """Kompletten Notch-Satz ersetzen (aus Plot-/GUI-Thread aufrufbar).
+        zi-Zeilen von Frequenzen, die bleiben, werden uebernommen (kein
+        erneutes Einschwingen); neue Frequenzen starten mit zi=0."""
+        freqs = [float(f) for f in freqs][: self.MAX_NOTCHES]
+
+        # zi bestehender Notches per Frequenz retten
+        old_slot, old_freqs = self._slot, self._freqs
+        old_zi = {}
+        if old_slot is not None:
+            for i, f in enumerate(old_freqs[: len(old_slot[1])]):
+                old_zi[f] = old_slot[1][i].copy()
+
+        if not freqs:
+            self._freqs = []
+            self._slot = None            # atomar: Notches aus
+            return
+
+        rows, zi_rows = [], []
+        for f in freqs:
+            f = float(np.clip(f, 1.0, self.sample_rate / 2.0 - 1.0))
+            b, a = signal.iirnotch(f, self.Q, fs=self.sample_rate)
+            rows.append(np.hstack([b, a]))       # a[0] == 1 (normalisiert)
+            zi_rows.append(old_zi.get(f, np.zeros(2)))
+
+        new_slot = [np.vstack(rows).astype(np.float64),
+                    np.vstack(zi_rows).astype(np.float64)]
+        self._freqs = freqs
+        self._slot = new_slot            # EIN Assignment — GIL-atomar
+
+    def reset_state(self):
+        """Filterzustand nullen (z.B. bei START nach laengerer Pause)."""
+        slot = self._slot
+        if slot is not None:
+            slot[1] = np.zeros_like(slot[1])     # Item-Assignment: GIL-atomar
+
+    def process(self, x):
+        """Audio-Thread. Gibt x UNVERAENDERT zurueck, wenn keine Notches
+        aktiv sind (keine Kopie); sonst float64-Array gleicher Laenge."""
+        slot = self._slot                # Referenz EINMAL greifen
+        if slot is None:
+            return x
+        sos, zi = slot
+        y, zi_new = signal.sosfilt(sos, np.asarray(x, dtype=np.float64), zi=zi)
+        slot[1] = zi_new                 # zurueck in DENSELBEN Slot
+        return y
+
+
 class FxLMSFilter:
     """
     Bandpass-Phaseninverter für aktive Rauschunterdrückung.

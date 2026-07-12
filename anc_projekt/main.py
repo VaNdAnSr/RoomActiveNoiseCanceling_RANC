@@ -21,7 +21,7 @@ except ImportError:
 
 import config
 from audio_io import AudioIO, list_devices, find_device, list_input_devices, list_output_devices
-from anc_engine import FxLMSFilter
+from anc_engine import FxLMSFilter, NotchBank
 from calibration import run_calibration, load_calibration
 from visualizer import Visualizer
 from spectrogram import SpectrogramWindow
@@ -53,6 +53,10 @@ _rec_busy: bool = False
 _mic_gain: float = 1.0
 _mic_check_active: bool = False
 _gate_dbfs: float = float(config.GATE_THRESHOLD_DBFS)  # aktive Gate-Schwelle (ggf. adaptiv)
+
+# Notch-Bank (Erweiterung #2): Modulebene — ueberlebt START/STOP, denn
+# anc_filter wird bei jedem START neu erzeugt, die Notches sollen bleiben.
+_notch_bank = NotchBank()
 
 # ── Design tokens ─────────────────────────────────────────────────────────────
 _BG    = "#0d0d12"
@@ -157,7 +161,11 @@ def audio_callback(x_block):
     # BUG-02 fix: try_match_and_load() moved out of audio callback (FFT verboten hier).
     # Initiales DB-Lookup laeuft jetzt einmalig in einem Startup-Hintergrundthread.
 
-    y = anc_filter.run(x_block)
+    # Notch-Vorfilterung (Erweiterung #2): angeklickte Frequenzen werden aus
+    # der ANC-Verarbeitung entfernt BEVOR Gate/Inverter sie sehen. Lock-frei;
+    # ohne aktive Notches wird x_block ohne Kopie durchgereicht.
+    x_nf = _notch_bank.process(x_block)
+    y = anc_filter.run(x_nf)
 
     rms = float(np.sqrt(np.mean(x_block ** 2)))
     _current_input_rms = rms
@@ -169,7 +177,7 @@ def audio_callback(x_block):
 
     if pattern_learner is not None:
         status = anc_filter.get_status()
-        pattern_learner.feed(x_block, anc_filter.get_weights(), status["attenuation_db"])
+        pattern_learner.feed(x_nf, anc_filter.get_weights(), status["attenuation_db"])
 
     if visualizer is not None:
         status = anc_filter.get_status()
@@ -320,6 +328,8 @@ def make_layout(input_list, output_list,
          sg.Text("—", key="-PATTERN-", font=F, background_color=_BG)],
         [sg.Text("Klassifikator", size=(12, 1), font=F, text_color=_DIM, background_color=_BG),
          sg.Text("—", key="-CLASSIFIER-", font=F, text_color=_TEXT, background_color=_BG)],
+        [sg.Text("Notch-Filter", size=(12, 1), font=F, text_color=_DIM, background_color=_BG),
+         sg.Text("—", key="-NOTCH-", font=F, text_color=_TEXT, background_color=_BG)],
         [sg.Multiline("", key="-EVLOG-", size=(65, 4), disabled=True,
                       autoscroll=True, background_color="#08080f",
                       text_color="#404055", font=("Consolas", 8),
@@ -496,6 +506,13 @@ def main():
         finalize=True, resizable=False, background_color=_BG,
     )
 
+    def _on_notch_change(freqs):
+        """Laeuft im PLOT-Thread des Spektrogramms, NICHT im GUI-Thread!
+        NotchBank.set_freqs ist lock-frei (Slot-Swap); das GUI-Label darf
+        aus fremden Threads NUR via write_event_value aktualisiert werden."""
+        _notch_bank.set_freqs(freqs)
+        window.write_event_value("-NOTCH-CHANGED-", list(freqs))
+
     # BUG-08 fix: DB-Fehler als deutsches Popup, kein Crash
     try:
         pattern_db = PatternDB()
@@ -594,6 +611,7 @@ def main():
                 _rms_history.clear()
                 if spectrogram is not None:          # NEU: Anzeige leeren
                     spectrogram.reset()
+                _notch_bank.reset_state()        # Einschwingzustand nullen
 
                 audio_io = AudioIO(input_device=in_idx, output_device=out_idx,
                                    process_callback=audio_callback)
@@ -940,7 +958,7 @@ def main():
         # ── SPEKTROGRAMM ──────────────────────────────────────────────────────
         elif event == "Spektrogramm oeffnen":
             if spectrogram is None:
-                spectrogram = SpectrogramWindow()
+                spectrogram = SpectrogramWindow(on_notch_change=_on_notch_change)
             spectrogram.start()     # idempotent — laeuft es, passiert nichts
 
         # ── MUSTER VERWALTEN ──────────────────────────────────────────────────
@@ -973,6 +991,13 @@ def main():
             window["-CLASSIFIER-"].update(
                 f"{nc.label_de(label)} — nicht gespeichert", text_color=color)
             _append_log(window, f"Geschuetzt: {nc.label_de(label)} — {reason}")
+
+        # ── NOTCH-FILTER (Erweiterung #2) ─────────────────────────────────────
+        elif event == "-NOTCH-CHANGED-":
+            freqs = values[event]
+            label = ",  ".join(f"{f:.0f} Hz" for f in freqs) if freqs else "—"
+            window["-NOTCH-"].update(label)
+            _append_log(window, f"Notch-Filter: {label}")
 
         # ── METER TICK ────────────────────────────────────────────────────────
         elif event == "-METER-":

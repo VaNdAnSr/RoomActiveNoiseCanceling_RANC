@@ -63,6 +63,11 @@ DB_MIN, DB_MAX = -90.0, -20.0   # dBFS (plasma)
 UPDATE_MS = 100                  # Tk-after-Intervall des Plot-Threads
 QUEUE_MAX = 32                   # ~3.7 s Puffer; danach werden Paare verworfen
 
+# ── Notch-Filter (Erweiterung #2) ─────────────────────────────────────
+NOTCH_MAX    = 3       # max. gleichzeitige Notches (aeltester fliegt raus)
+NOTCH_TOL_HZ = 8.0     # Klick-Toleranz: Klick nahe einer Linie = Entfernen
+_NOTCH_COLOR = "#ff3050"
+
 # Farben passend zum bestehenden Visualizer
 _BG_FIG = "#1a1a2e"
 _BG_AX = "#16213e"
@@ -76,7 +81,7 @@ _SILENCE = np.zeros(HOP, dtype=np.float32)
 class SpectrogramWindow:
     """Scrollendes Vor/Nach-Spektrogramm (2 Panels) in eigenem Fenster/Thread."""
 
-    def __init__(self):
+    def __init__(self, on_notch_change=None):
         self._q = queue.Queue(maxsize=QUEUE_MAX)
         # Vorallokierte Sammel-Puffer (kein np.concatenate im Callback).
         # Nur der Audio-Thread schreibt hier.
@@ -88,6 +93,12 @@ class SpectrogramWindow:
         self._running = False
         self._thread = None
         self._reset_evt = threading.Event()
+        # Notch-Filter (Erweiterung #2): Frequenzliste lebt in der Instanz —
+        # ueberlebt Fenster-Schliessen/Neuoeffnen und STOP/START.
+        # Geschrieben wird sie NUR im Plot-Thread (Klick-Handler).
+        self.on_notch_change = on_notch_change  # callback(list[float]) — laeuft im Plot-Thread!
+        self._notch_freqs = []                  # Insertion-Reihenfolge = Alter
+        self._notch_artists = {}                # freq -> [line_in, line_out, text]
 
     # ── Producer-Seite: laeuft im sounddevice-Thread ──────────────────
     @staticmethod
@@ -190,6 +201,7 @@ class SpectrogramWindow:
                      constrained_layout=True)
         ax_in = fig.add_subplot(1, 2, 1)
         ax_out = fig.add_subplot(1, 2, 2, sharey=ax_in)
+        self._ax_in, self._ax_out = ax_in, ax_out
 
         def _style(ax, title):
             ax.set_facecolor(_BG_AX)
@@ -238,6 +250,17 @@ class SpectrogramWindow:
 
         self._canvas = FigureCanvasTkAgg(fig, master=self._root)
         self._canvas.get_tk_widget().pack(fill=tk.BOTH, expand=True)
+
+        # Notch-Linien aus frueherer Session neu zeichnen (Fenster-Reopen —
+        # _run() erzeugt Figure/Achsen jedes Mal neu, die Freq-Liste bleibt).
+        self._notch_artists = {}
+        for f in list(self._notch_freqs):
+            self._draw_notch(f)
+
+        # Klick-Handler: Frequenz im linken Panel anklicken -> Notch togglen.
+        # Der mpl-Event feuert im Tk-mainloop DIESES Threads (Plot-Thread).
+        self._canvas.mpl_connect("button_press_event", self._on_click)
+
         self._canvas.draw()
 
         # Layout nach erstem Draw einfrieren: constrained_layout wuerde
@@ -258,6 +281,58 @@ class SpectrogramWindow:
             self._root.destroy()
         except tk.TclError:
             pass
+
+    # ── Notch-Filter: Klick-Interaktion (alles im Plot-Thread) ────────
+    def _draw_notch(self, f):
+        line_in = self._ax_in.axhline(f, color=_NOTCH_COLOR, lw=1.4, alpha=0.9)
+        line_out = self._ax_out.axhline(f, color=_NOTCH_COLOR, lw=1.4,
+                                        alpha=0.9, ls="--")
+        txt = self._ax_in.text(-TIME_SPAN_S + 0.3, min(f + 6.0, FREQ_MAX - 14.0),
+                               "Notch %.0f Hz" % f,
+                               color=_NOTCH_COLOR, fontsize=7, alpha=0.9)
+        self._notch_artists[f] = [line_in, line_out, txt]
+
+    def _erase_notch(self, f):
+        for art in self._notch_artists.pop(f, []):
+            try:
+                art.remove()
+            except (ValueError, NotImplementedError):
+                pass
+
+    def _notify_notch_change(self):
+        if self.on_notch_change is None:
+            return
+        try:
+            self.on_notch_change(list(self._notch_freqs))
+        except Exception:
+            pass   # Callback-Fehler duerfen den Plot-Thread nie killen
+
+    def _on_click(self, ev):
+        """matplotlib button_press_event. NUR linkes Panel ("Eingang"),
+        nur Linksklick. ev.ydata ist bereits die Frequenz in Hz
+        (Daten-Koordinaten) — KEINE Pixel-Umrechnung noetig."""
+        if ev.inaxes is not getattr(self, "_ax_in", None):
+            return                       # rechtes Panel, Colorbar oder Rand
+        if ev.ydata is None or ev.button != 1:
+            return
+        f = float(np.clip(ev.ydata, FREQ_MIN + 2.0, FREQ_MAX - 2.0))
+
+        # Toggle: Klick nahe einer bestehenden Linie -> Notch entfernen
+        hit = next((nf for nf in self._notch_freqs
+                    if abs(nf - f) <= NOTCH_TOL_HZ), None)
+        if hit is not None:
+            self._notch_freqs.remove(hit)
+            self._erase_notch(hit)
+        else:
+            f = round(f, 1)
+            if len(self._notch_freqs) >= NOTCH_MAX:
+                oldest = self._notch_freqs.pop(0)    # aeltesten ersetzen
+                self._erase_notch(oldest)
+            self._notch_freqs.append(f)
+            self._draw_notch(f)
+
+        self._canvas.draw_idle()
+        self._notify_notch_change()
 
     def _column(self, ring):
         """Eine Spektrogramm-Spalte aus dem uebergebenen Ring berechnen."""
