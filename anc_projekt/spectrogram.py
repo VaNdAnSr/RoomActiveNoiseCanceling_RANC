@@ -68,6 +68,17 @@ NOTCH_MAX    = 3       # max. gleichzeitige Notches (aeltester fliegt raus)
 NOTCH_TOL_HZ = 8.0     # Klick-Toleranz: Klick nahe einer Linie = Entfernen
 _NOTCH_COLOR = "#ff3050"
 
+# ── Peak-Marker (Erweiterung #3) ──────────────────────────────────────
+PEAK_COUNT          = 3                              # max. markierte Peaks
+PEAK_AVG_S          = 2.0                            # Mittelungsfenster (s)
+PEAK_AVG_COLS       = max(1, int(round(PEAK_AVG_S / HOP_S)))   # ~17 Spalten
+PEAK_UPDATE_TICKS   = 10                             # nur jeden 10. Daten-Tick (~1 s)
+PEAK_MIN_DIST_HZ    = 10.0                           # Mindestabstand zwischen Peaks
+PEAK_NOTCH_EXCL_HZ  = NOTCH_TOL_HZ                  # +-8 Hz um Notches: nicht markieren
+PEAK_MIN_DB         = -85.0                          # unter dieser Schwelle: kein Marker
+PEAK_LABEL_GAP_HZ   = 14.0                           # min. vertikaler Label-Abstand
+_PEAK_COLOR         = "#ffe08a"                      # hellgelb -- Kontrast zu Notch-Rot
+
 # Farben passend zum bestehenden Visualizer
 _BG_FIG = "#1a1a2e"
 _BG_AX = "#16213e"
@@ -99,6 +110,11 @@ class SpectrogramWindow:
         self.on_notch_change = on_notch_change  # callback(list[float]) — laeuft im Plot-Thread!
         self._notch_freqs = []                  # Insertion-Reihenfolge = Alter
         self._notch_artists = {}                # freq -> [line_in, line_out, text]
+        # Peak-Marker (Erweiterung #3): Artist-Slots werden in _run() erzeugt
+        # (Figure existiert erst dort); der Tick-Zaehler lebt hier.
+        self._peak_tick = 0
+        self._peak_lines = []
+        self._peak_texts = []
 
     # ── Producer-Seite: laeuft im sounddevice-Thread ──────────────────
     @staticmethod
@@ -176,6 +192,7 @@ class SpectrogramWindow:
         f_bins = freqs[mask]
         n_freq = len(f_bins)
         df = f_bins[1] - f_bins[0]
+        self._f_bins = f_bins        # Peak-Marker braucht die Frequenzachse
 
         self._win = np.hanning(FFT_N)
         self._win_scale = np.sum(self._win) / 2.0   # Hann-Amplitudenkorrektur
@@ -257,6 +274,19 @@ class SpectrogramWindow:
         for f in list(self._notch_freqs):
             self._draw_notch(f)
 
+        # Peak-Marker (Erweiterung #3): 3 feste Line+Text-Slots, unsichtbar
+        # angelegt -- danach NIE neue Artists, nur set_ydata/set_text/set_visible.
+        self._peak_lines = []
+        self._peak_texts = []
+        for _ in range(PEAK_COUNT):
+            ln = ax_in.axhline(0.0, color=_PEAK_COLOR, lw=0.9,
+                               ls=(0, (4, 3)), alpha=0.85, visible=False)
+            tx = ax_in.text(-0.5, 0.0, "", color=_PEAK_COLOR, fontsize=7,
+                            ha="right", va="bottom", alpha=0.9, visible=False)
+            self._peak_lines.append(ln)
+            self._peak_texts.append(tx)
+        self._peak_tick = 0
+
         # Klick-Handler: Frequenz im linken Panel anklicken -> Notch togglen.
         # Der mpl-Event feuert im Tk-mainloop DIESES Threads (Plot-Thread).
         self._canvas.mpl_connect("button_press_event", self._on_click)
@@ -331,8 +361,57 @@ class SpectrogramWindow:
             self._notch_freqs.append(f)
             self._draw_notch(f)
 
+        self._update_peaks()      # Notch geaendert -> Peak-Ausschluss sofort anwenden
         self._canvas.draw_idle()
         self._notify_notch_change()
+
+    # ── Peak-Marker (Erweiterung #3) — alles im Plot-Thread ──────────
+    def _update_peaks(self):
+        """Die PEAK_COUNT dominantesten Frequenzen im EINGANG markieren.
+        Mittelung ueber die letzten PEAK_AVG_COLS Spalten von Z_in (~2 s).
+        Recycelt die festen Artist-Slots -- erzeugt NIE neue Artists."""
+        avg_db = self._Z_in[:, -PEAK_AVG_COLS:].mean(axis=1)
+
+        # Bins nahe aktiver Notches ausschliessen (sonst gelbe Linie
+        # redundant ueber der roten Notch-Linie)
+        work = avg_db.copy()
+        for nf in self._notch_freqs:
+            work[np.abs(self._f_bins - nf) <= PEAK_NOTCH_EXCL_HZ] = -np.inf
+
+        # Greedy-Peak-Suche mit Mindestabstand
+        peaks = []                                   # [(freq_hz, db), ...]
+        for _ in range(PEAK_COUNT):
+            idx = int(np.argmax(work))
+            if not np.isfinite(work[idx]) or work[idx] < PEAK_MIN_DB:
+                break                                # Rest ist Rauschboden
+            fpk = float(self._f_bins[idx])
+            peaks.append((fpk, float(avg_db[idx])))
+            work[np.abs(self._f_bins - fpk) < PEAK_MIN_DIST_HZ] = -np.inf
+
+        # Label-Y-Positionen entzerren (aufsteigend sortieren, hochschieben,
+        # oben deckeln, ggf. zurueckschieben) -- verhindert Label-Overlap
+        peaks.sort(key=lambda p: p[0])
+        ys = [f + 4.0 for f, _ in peaks]
+        for i in range(1, len(ys)):
+            ys[i] = max(ys[i], ys[i - 1] + PEAK_LABEL_GAP_HZ)
+        if ys:
+            ys[-1] = min(ys[-1], FREQ_MAX - 10.0)
+            for i in range(len(ys) - 2, -1, -1):
+                ys[i] = min(ys[i], ys[i + 1] - PEAK_LABEL_GAP_HZ)
+
+        # Feste Slots befuellen; ungenutzte verstecken
+        for i in range(PEAK_COUNT):
+            ln, tx = self._peak_lines[i], self._peak_texts[i]
+            if i < len(peaks):
+                f, db = peaks[i]
+                ln.set_ydata([f, f])
+                tx.set_position((-0.5, ys[i]))
+                tx.set_text("%.0f Hz / %.0f dB" % (f, db))
+                ln.set_visible(True)
+                tx.set_visible(True)
+            else:
+                ln.set_visible(False)
+                tx.set_visible(False)
 
     def _column(self, ring):
         """Eine Spektrogramm-Spalte aus dem uebergebenen Ring berechnen."""
@@ -357,6 +436,10 @@ class SpectrogramWindow:
             self._Z_out[:] = DB_MIN
             self._ring_in[:] = 0.0
             self._ring_out[:] = 0.0
+            self._peak_tick = 0
+            for ln, tx in zip(self._peak_lines, self._peak_texts):
+                ln.set_visible(False)
+                tx.set_visible(False)
             while True:                 # Queue leeren
                 try:
                     self._q.get_nowait()
@@ -385,6 +468,10 @@ class SpectrogramWindow:
             updated = True
 
         if updated:
+            self._peak_tick += 1
+            if self._peak_tick >= PEAK_UPDATE_TICKS:
+                self._peak_tick = 0
+                self._update_peaks()
             self._quad_in.set_array(self._Z_in.ravel())
             self._quad_out.set_array(self._Z_out.ravel())
             self._canvas.draw_idle()
