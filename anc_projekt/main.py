@@ -53,6 +53,15 @@ _rec_busy: bool = False
 _mic_gain: float = 1.0
 _mic_check_active: bool = False
 _gate_dbfs: float = float(config.GATE_THRESHOLD_DBFS)  # aktive Gate-Schwelle (ggf. adaptiv)
+# Frequenz-Gate (Erweiterung #5): aktives ANC-Band + Debounce-Zustand.
+# Butterworth erst neu rechnen, wenn der Slider _BAND_DEBOUNCE_S ruhig ist —
+# sonst wird der Bandpass beim Ziehen permanent neu eingeschwungen (Pumpen).
+_freq_low:  float = float(config.FREQ_LOW)
+_freq_high: float = float(config.FREQ_HIGH)
+_band_pending: bool = False
+_band_last_change: float = 0.0
+_BAND_DEBOUNCE_S = 0.4
+_BAND_MIN_GAP_HZ = 20.0
 
 # Notch-Bank (Erweiterung #2): Modulebene — ueberlebt START/STOP, denn
 # anc_filter wird bei jedem START neu erzeugt, die Notches sollen bleiben.
@@ -219,7 +228,8 @@ def _sec(title):
 
 def make_layout(input_list, output_list,
                 default_input=None, default_output=None,
-                default_gain=1, default_wide=False):
+                default_gain=1, default_wide=False,
+                default_flow=None, default_fhigh=None):
     F  = ("Segoe UI", 9)
     FB = ("Segoe UI", 9, "bold")
     FH = ("Segoe UI", 8)
@@ -227,6 +237,8 @@ def make_layout(input_list, output_list,
 
     _def_in  = default_input  or (input_list[0]  if input_list  else "")
     _def_out = default_output or (output_list[0] if output_list else "")
+    _flow  = int(default_flow  if default_flow  is not None else config.FREQ_LOW)
+    _fhigh = int(default_fhigh if default_fhigh is not None else config.FREQ_HIGH)
 
     return [
         # ── Header ───────────────────────────────────────────────────────────
@@ -254,14 +266,26 @@ def make_layout(input_list, output_list,
                  text_color=_GRN, background_color=_BG, visible=False)],
         [sg.Text("Modus", size=(8, 1), font=F, text_color=_DIM, background_color=_BG),
          sg.Radio("Bass-ANC  20-200 Hz", "MODE", default=not default_wide, key="-BASS-",
-                  font=F, background_color=_BG),
-         sg.Radio("Breitband  20-800 Hz", "MODE", default=default_wide, key="-WIDE-",
-                  font=F, background_color=_BG)],
+                  font=F, background_color=_BG, enable_events=True),
+         sg.Radio("Breitband  20-500 Hz", "MODE", default=default_wide, key="-WIDE-",
+                  font=F, background_color=_BG, enable_events=True)],
         [sg.Text("Mic-Gain", size=(8, 1), font=F, text_color=_DIM, background_color=_BG),
          sg.Slider(range=(1, 20), default_value=default_gain, orientation="h", key="-MIC-GAIN-",
                    size=(30, 14), enable_events=True, font=FH,
                    background_color=_BG),
          sg.Text(f"{default_gain}x", key="-GAIN-LABEL-", size=(4, 1), font=FB,
+                 text_color=_GRN, background_color=_BG)],
+        [sg.Text("Band unten", size=(8, 1), font=FH, text_color=_DIM, background_color=_BG),
+         sg.Slider(range=(20, 480), default_value=_flow, resolution=5,
+                   orientation="h", key="-FREQ-LOW-", size=(30, 14),
+                   enable_events=True, font=FH, background_color=_BG),
+         sg.Text(f"{_flow} Hz", key="-FREQ-LOW-LBL-", size=(7, 1), font=FB,
+                 text_color=_GRN, background_color=_BG)],
+        [sg.Text("Band oben", size=(8, 1), font=FH, text_color=_DIM, background_color=_BG),
+         sg.Slider(range=(40, 500), default_value=_fhigh, resolution=5,
+                   orientation="h", key="-FREQ-HIGH-", size=(30, 14),
+                   enable_events=True, font=FH, background_color=_BG),
+         sg.Text(f"{_fhigh} Hz", key="-FREQ-HIGH-LBL-", size=(7, 1), font=FB,
                  text_color=_GRN, background_color=_BG)],
         [sg.Text("Voreinst.", size=(8, 1), font=F, text_color=_DIM, background_color=_BG),
          sg.Button("Piezo-Preset", key="-PIEZO-PRESET-", button_color=(_TEXT, _MUTE),
@@ -475,10 +499,23 @@ def main():
     global audio_io, anc_filter, visualizer, spectrogram, pattern_db, pattern_learner
     global _trittschall_count, _log_timer_active, _meter_timer_active, _db_history, _rms_history
     global _rec_buffer, _rec_busy, _mic_gain, _mic_check_active, _gate_dbfs
+    global _freq_low, _freq_high, _band_pending, _band_last_change
 
     def _append_log(window, msg):
         ts = datetime.now().strftime("%H:%M:%S")
         window["-EVLOG-"].update(f"[{ts}] {msg}\n", append=True)
+
+    def _set_band_ui(window, lo, hi):
+        """Slider + Labels auf (lo, hi) setzen und Anwendung debounced anstossen.
+        NUR aus dem GUI-MAIN-Thread aufrufen."""
+        global _freq_low, _freq_high, _band_pending, _band_last_change
+        _freq_low, _freq_high = float(lo), float(hi)
+        window["-FREQ-LOW-"].update(value=int(lo))
+        window["-FREQ-HIGH-"].update(value=int(hi))
+        window["-FREQ-LOW-LBL-"].update(f"{lo:.0f} Hz")
+        window["-FREQ-HIGH-LBL-"].update(f"{hi:.0f} Hz")
+        _band_pending = True
+        _band_last_change = time.monotonic()
 
     _setup_theme()
     input_list  = build_input_list()
@@ -497,12 +534,18 @@ def main():
     _saved_gain    = int(_settings.get("mic_gain", 1))
     _saved_wide    = bool(_settings.get("mode_wide", False))
     _mic_gain      = float(_saved_gain)
+    # Frequenz-Gate (Erweiterung #5): letztes Band aus settings.json
+    _freq_low  = float(_settings.get("freq_low",  config.FREQ_LOW))
+    _freq_high = float(_settings.get("freq_high", config.FREQ_HIGH))
+    if _freq_low > _freq_high - _BAND_MIN_GAP_HZ:      # korrupte Settings abfangen
+        _freq_low, _freq_high = float(config.FREQ_LOW), float(config.FREQ_HIGH)
 
     window = sg.Window(
         "RANC  —  Aktive Geraeuschdaempfung",
         make_layout(input_list, output_list,
                     default_input=_def_in, default_output=_def_out,
-                    default_gain=_saved_gain, default_wide=_saved_wide),
+                    default_gain=_saved_gain, default_wide=_saved_wide,
+                    default_flow=_freq_low, default_fhigh=_freq_high),
         finalize=True, resizable=False, background_color=_BG,
     )
 
@@ -563,6 +606,22 @@ def main():
     while True:
         event, values = window.read(timeout=500)
 
+        # ── Frequenz-Gate (Erweiterung #5): debounced anwenden ────────────
+        # Laeuft bei JEDEM Loop-Durchlauf (spaetestens alle 250 ms via
+        # -METER-). Butterworth + zi werden erst neu gebaut, wenn der
+        # Slider _BAND_DEBOUNCE_S ruhig war — s. Modul-Kommentar oben.
+        if _band_pending and (time.monotonic() - _band_last_change) >= _BAND_DEBOUNCE_S:
+            _band_pending = False
+            if anc_filter is not None:
+                try:
+                    anc_filter.set_band(_freq_low, _freq_high)   # lock-freier Slot-Swap
+                except ValueError as ve:
+                    sg.popup_error(f"Ungueltiges Frequenzband:\n{ve}", title="Fehler",
+                                   background_color=_SURF, text_color=_TEXT)
+            if spectrogram is not None:
+                spectrogram.set_band(_freq_low, _freq_high)      # Gate-Zone nachziehen
+            _append_log(window, f"ANC-Band: {_freq_low:.0f}-{_freq_high:.0f} Hz")
+
         if event in (sg.WIN_CLOSED, None):
             # Settings beim Schließen speichern (values enthält letzte Widget-Zustände)
             if isinstance(values, dict):
@@ -573,6 +632,8 @@ def main():
                                                values.get("-OUTPUT-", "")),
                     "mic_gain":            int(_mic_gain),
                     "mode_wide":           bool(values.get("-WIDE-", False)),
+                    "freq_low":            float(_freq_low),
+                    "freq_high":           float(_freq_high),
                 })
             break
 
@@ -587,7 +648,10 @@ def main():
             try:
                 in_idx  = device_index_from_selection(values["-INPUT-"])
                 out_idx = device_index_from_selection(values["-OUTPUT-"])
-                freq_high = 800 if values["-WIDE-"] else config.FREQ_HIGH
+                # Frequenz-Gate (Erweiterung #5): Band kommt aus den Slidern
+                # (validierte Modul-Globals, nicht values[] — die Radios sind
+                # nur noch Presets, die die Slider setzen).
+                freq_low, freq_high = _freq_low, _freq_high
 
                 cal = load_calibration()
                 fl  = cal["filter_length"]                              if cal else config.FILTER_LENGTH
@@ -607,7 +671,7 @@ def main():
 
                 anc_filter = FxLMSFilter(
                     filter_length=fl, mu=mu,
-                    freq_low=config.FREQ_LOW, freq_high=freq_high,
+                    freq_low=freq_low, freq_high=freq_high,
                     secondary_path_delay=spd,
                     gate_threshold_dbfs=_gate_dbfs,
                 )
@@ -776,6 +840,26 @@ def main():
             sg.popup_error(f"Kalibrierung fehlgeschlagen:\n{values[event]}", title="Fehler",
                            background_color=_SURF, text_color=_TEXT)
             window["-STATUS-"].update("Bereit", text_color=_DIM)
+
+        # ── FREQUENZ-GATE (Erweiterung #5) ────────────────────────────────
+        elif event in ("-FREQ-LOW-", "-FREQ-HIGH-"):
+            lo = float(values["-FREQ-LOW-"])
+            hi = float(values["-FREQ-HIGH-"])
+            # Validierung LOW < HIGH: der bewegte Slider schiebt den anderen
+            # vor sich her (Mindestabstand _BAND_MIN_GAP_HZ) — kein Popup,
+            # kein ungueltiger Zustand moeglich.
+            if lo > hi - _BAND_MIN_GAP_HZ:
+                if event == "-FREQ-LOW-":
+                    hi = min(500.0, lo + _BAND_MIN_GAP_HZ)
+                else:
+                    lo = max(20.0, hi - _BAND_MIN_GAP_HZ)
+            _set_band_ui(window, lo, hi)
+
+        elif event == "-BASS-":      # Preset: klassisches Bass-Band
+            _set_band_ui(window, 20.0, 200.0)
+
+        elif event == "-WIDE-":      # Preset: Breitband (Slider-/Anzeige-Maximum)
+            _set_band_ui(window, 20.0, 500.0)
 
         # ── MIC-GAIN ──────────────────────────────────────────────────────────
         elif event == "-MIC-GAIN-":
@@ -966,6 +1050,9 @@ def main():
             if spectrogram is None:
                 spectrogram = SpectrogramWindow(on_notch_change=_on_notch_change,
                                                 on_auto_suggest=_on_auto_suggest)
+            # Frequenz-Gate (Erweiterung #5): aktuelles Band VOR start()
+            # setzen — _run() liest self._band beim Artist-Aufbau.
+            spectrogram.set_band(_freq_low, _freq_high)
             spectrogram.start()     # idempotent — laeuft es, passiert nichts
 
         # ── MUSTER VERWALTEN ──────────────────────────────────────────────────

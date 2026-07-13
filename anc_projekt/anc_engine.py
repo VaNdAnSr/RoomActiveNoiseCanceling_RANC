@@ -112,12 +112,15 @@ class FxLMSFilter:
         self.mu          = mu            if mu            is not None else config.MU
         self.sample_rate = sample_rate   if sample_rate   is not None else config.SAMPLE_RATE
 
-        nyq  = self.sample_rate / 2.0
-        low  = (freq_low  or config.FREQ_LOW)  / nyq
-        high = (freq_high or config.FREQ_HIGH) / nyq
-        # SOS: numerisch stabil bei niedrigen Frequenzen (verhindert Overflow)
-        self.sos = signal.butter(4, [low, high], btype='band', output='sos')
-        self.zi  = signal.sosfilt_zi(self.sos)
+        # ── Frequenz-Gate (Erweiterung #5) ─────────────────────────────────
+        # Bandgrenzen als Instanz-Attribute; Bandpass lebt in EINEM Slot
+        # [sos, zi] — lock-freier Austausch nach dem NotchBank-Muster:
+        # set_band() baut den Slot komplett NEU und tauscht ihn mit EINEM
+        # Referenz-Assignment (GIL-atomar). run() greift die Referenz einmal
+        # pro Block und schreibt zi in DENSELBEN Slot zurueck.
+        self.freq_low  = float(freq_low  if freq_low  is not None else config.FREQ_LOW)
+        self.freq_high = float(freq_high if freq_high is not None else config.FREQ_HIGH)
+        self._bp_slot  = self._build_band_slot(self.freq_low, self.freq_high)
 
         # Gate-Schwelle: konfigurierbar (z.B. adaptiv aus Kalibrierung:
         # Rauschboden + 10 dB). Feste -40 dBFS waren fuer typische Raum-
@@ -180,6 +183,35 @@ class FxLMSFilter:
         # ~200 ms Stummschaltung nach Divergenz-Reset (via _out_gain-Envelope)
         self._DIV_MUTE_N = max(1, int(0.2 * self.sample_rate / config.BLOCK_SIZE))
 
+    # ── Frequenz-Gate (Erweiterung #5) ─────────────────────────────────────────
+
+    def _build_band_slot(self, low, high):
+        """Butterworth-Bandpass-Slot [sos, zi] fuer die gegebenen Grenzen bauen.
+        SOS: numerisch stabil bei niedrigen Frequenzen (verhindert Overflow)."""
+        nyq  = self.sample_rate / 2.0
+        low  = float(np.clip(low,  1.0, nyq * 0.90))
+        high = float(np.clip(high, low + 1.0, nyq * 0.95))
+        sos  = signal.butter(4, [low / nyq, high / nyq], btype='band', output='sos')
+        return [sos, signal.sosfilt_zi(sos)]
+
+    def set_band(self, low, high):
+        """Bandpass-Grenzen im LAUFENDEN Betrieb aendern (GUI-Thread).
+
+        Lock-frei wie NotchBank.set_freqs(): Slot [sos, zi] komplett neu
+        bauen, dann EIN Referenz-Assignment (GIL-atomar). Der Audio-Thread
+        arbeitet einen ggf. schon gegriffenen alten Slot noch zu Ende —
+        harmlos, ab dem naechsten Block gilt das neue Band.
+
+        Gain, Warmup-Zaehler und Divergenz-Tracker bleiben unangetastet:
+        der Phaseninverter muss nach einem Bandwechsel NICHT neu konvergieren,
+        nur der Bandpass schwingt kurz neu ein (< 100 ms).
+        """
+        low, high = float(low), float(high)
+        if not (0.0 < low < high):
+            raise ValueError("FREQ_LOW muss > 0 und < FREQ_HIGH sein")
+        self.freq_low, self.freq_high = low, high
+        self._bp_slot = self._build_band_slot(low, high)   # EIN Assignment
+
     # ── Lifecycle ──────────────────────────────────────────────────────────────
 
     def start(self):
@@ -190,7 +222,7 @@ class FxLMSFilter:
         self.active = False
 
     def reset(self):
-        self.zi                = signal.sosfilt_zi(self.sos)
+        self._bp_slot          = self._build_band_slot(self.freq_low, self.freq_high)
         self.attenuation_db    = 0.0
         self._gain             = 1.0
         self._blocks_processed = 0
@@ -218,7 +250,8 @@ class FxLMSFilter:
         self._gain = 0.0                       # Gewicht auf Null
         self._delay_buf.clear()                # Delay-Buffer leeren ...
         self._delay_buf.extend([0.0] * self._secondary_path_delay)  # ... und mit Stille fuellen
-        self.zi = signal.sosfilt_zi(self.sos)  # Bandpass-Zustand neutralisieren
+        # Bandpass-Zustand neutralisieren (Slot-Swap — Audio-Thread-sicher)
+        self._bp_slot = self._build_band_slot(self.freq_low, self.freq_high)
         self._rms_anti_ema  = 0.0
         self._clip_frac_ema = 0.0
         self.attenuation_db = 0.0
@@ -286,8 +319,11 @@ class FxLMSFilter:
 
         x = np.asarray(x_block, dtype=np.float64)
 
-        # SOS-Bandpass: selektiert 20-200 Hz, numerisch stabil
-        x_f, self.zi = signal.sosfilt(self.sos, x, zi=self.zi)
+        # SOS-Bandpass (Frequenz-Gate): Slot-Referenz EINMAL greifen (lock-frei),
+        # zi in DENSELBEN Slot zurueckschreiben — s. set_band()-Docstring.
+        slot = self._bp_slot
+        x_f, zi_new = signal.sosfilt(slot[0], x, zi=slot[1])
+        slot[1] = zi_new
 
         rms_in = float(np.sqrt(np.mean(x ** 2)))
         rms    = float(np.sqrt(np.mean(x_f ** 2)))

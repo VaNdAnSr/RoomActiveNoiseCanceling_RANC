@@ -135,6 +135,14 @@ class SpectrogramWindow:
         self._suggest_pending = False       # Popup offen -> keine neue Meldung
         self._suggest_pending_t = 0.0
         self._declined = {}                 # freq -> monotonic der Ablehnung
+        # Frequenz-Gate (Erweiterung #5): aktives ANC-Band. set_band() laeuft
+        # im GUI-MAIN-Thread und macht NUR ein Tuple-Assignment (GIL-atomar)
+        # + Event; die Linien-Artists fasst ausschliesslich der Plot-Thread
+        # an (_run() beim Aufbau, _tick() beim Update).
+        self._band = (float(config.FREQ_LOW), float(config.FREQ_HIGH))
+        self._band_dirty = threading.Event()
+        self._band_lines = []      # [lo_in, hi_in, lo_out, hi_out] — gerade Indizes = low
+        self._band_label = None
 
     # ── Producer-Seite: laeuft im sounddevice-Thread ──────────────────
     @staticmethod
@@ -223,6 +231,14 @@ class SpectrogramWindow:
         else:
             self._declined[f] = time.monotonic()
 
+    def set_band(self, low, high):
+        """Erweiterung #5: aktive ANC-Bandgrenzen setzen (GUI-MAIN-Thread).
+        Threadsicher ohne Lock: Tuple-Assignment + Event. Ist das Fenster
+        geschlossen, zeichnet _run() beim naechsten Oeffnen direkt das
+        aktuelle Band (liest self._band beim Artist-Aufbau)."""
+        self._band = (float(low), float(high))
+        self._band_dirty.set()
+
     def _add_notch_direct(self, f):
         """NUR aufrufen, wenn der Plot-Thread NICHT laeuft (Fenster zu).
         Keine Artists anfassen — die existieren ohne Fenster nicht."""
@@ -283,11 +299,10 @@ class SpectrogramWindow:
             ax.set_ylim(FREQ_MIN, FREQ_MAX)
             ax.set_xticks([-30, -20, -10, 0])
             ax.set_xticklabels(["-30 s", "-20 s", "-10 s", "jetzt"])
-            # Referenzlinien: 50-Hz-Netzbrummen + ANC-Arbeitsband (beide Panels,
-            # sonst hinkt der optische Vergleich)
+            # Referenzlinie 50-Hz-Netzbrummen. Die ANC-Band-Linien sind KEINE
+            # statischen Artists mehr — Erweiterung #5 zeichnet sie updatebar
+            # nach den _style()-Aufrufen (s. unten).
             ax.axhline(50, color="#00e8e8", lw=0.7, ls="--", alpha=0.6)
-            ax.axhline(config.FREQ_LOW, color="#00e872", lw=0.7, ls="--", alpha=0.5)
-            ax.axhline(config.FREQ_HIGH, color="#00e872", lw=0.7, ls="--", alpha=0.5)
 
         _style(ax_in, "Eingang \U0001F3A4")    # Mikrofon-Emoji
         _style(ax_out, "Ausgang \U0001F50A")   # Lautsprecher-Emoji
@@ -295,9 +310,23 @@ class SpectrogramWindow:
         ax_out.tick_params(labelleft=False)    # geteilte Y-Achse, Labels nur links
         ax_in.text(-TIME_SPAN_S + 0.3, 54, "50 Hz Netz", color="#00e8e8",
                    fontsize=7, alpha=0.8)
-        ax_in.text(-TIME_SPAN_S + 0.3, config.FREQ_HIGH + 8,
-                   "ANC-Band %s-%s Hz" % (config.FREQ_LOW, config.FREQ_HIGH),
-                   color="#00e872", fontsize=7, alpha=0.7)
+
+        # Frequenz-Gate (Erweiterung #5): updatebare Band-Linien in BEIDEN
+        # Panels (sonst hinkt der optische Vergleich) + EIN Label links.
+        # self._band wird hier gelesen — Fenster-Reopen zeigt sofort das
+        # aktuelle Band, auch wenn set_band() bei geschlossenem Fenster kam.
+        band_lo, band_hi = self._band
+        self._band_lines = []
+        for ax in (ax_in, ax_out):
+            self._band_lines.append(ax.axhline(
+                band_lo, color="#00e872", lw=0.9, ls="--", alpha=0.7))
+            self._band_lines.append(ax.axhline(
+                band_hi, color="#00e872", lw=0.9, ls="--", alpha=0.7))
+        self._band_label = ax_in.text(
+            -TIME_SPAN_S + 0.3, min(band_hi + 8.0, FREQ_MAX - 10.0),
+            "ANC-Band %.0f-%.0f Hz" % (band_lo, band_hi),
+            color="#00e872", fontsize=7, alpha=0.7)
+        self._band_dirty.clear()   # frisch gezeichnet — kein pending Update
 
         # QuadMeshes EINMAL erzeugen, danach nur noch set_array() (Performance!).
         # GEMEINSAME Farbskala: identisches vmin/vmax fuer beide Panels.
@@ -589,6 +618,18 @@ class SpectrogramWindow:
                     break
             self._quad_in.set_array(self._Z_in.ravel())
             self._quad_out.set_array(self._Z_out.ravel())
+            self._canvas.draw_idle()
+
+        # Frequenz-Gate (Erweiterung #5): Band-Linien nachziehen
+        if self._band_dirty.is_set():
+            self._band_dirty.clear()
+            lo, hi = self._band
+            for i, ln in enumerate(self._band_lines):
+                y = lo if i % 2 == 0 else hi
+                ln.set_ydata([y, y])
+            self._band_label.set_position(
+                (-TIME_SPAN_S + 0.3, min(hi + 8.0, FREQ_MAX - 10.0)))
+            self._band_label.set_text("ANC-Band %.0f-%.0f Hz" % (lo, hi))
             self._canvas.draw_idle()
 
         # Auto-Notch (Erweiterung #4): vom GUI-Thread bestaetigte Vorschlaege
