@@ -513,6 +513,12 @@ def main():
         _notch_bank.set_freqs(freqs)
         window.write_event_value("-NOTCH-CHANGED-", list(freqs))
 
+    def _on_auto_suggest(freq, seconds):
+        """Laeuft im PLOT-Thread des Spektrogramms, NICHT im GUI-Thread!
+        sg.popup_yes_no() ist hier VERBOTEN (falscher Thread / kein Tk-Kontext
+        des Hauptfensters) — nur Event an den Haupt-GUI-Thread weiterreichen."""
+        window.write_event_value("-AUTO-NOTCH-", (freq, seconds))
+
     # BUG-08 fix: DB-Fehler als deutsches Popup, kein Crash
     try:
         pattern_db = PatternDB()
@@ -958,7 +964,8 @@ def main():
         # ── SPEKTROGRAMM ──────────────────────────────────────────────────────
         elif event == "Spektrogramm oeffnen":
             if spectrogram is None:
-                spectrogram = SpectrogramWindow(on_notch_change=_on_notch_change)
+                spectrogram = SpectrogramWindow(on_notch_change=_on_notch_change,
+                                                on_auto_suggest=_on_auto_suggest)
             spectrogram.start()     # idempotent — laeuft es, passiert nichts
 
         # ── MUSTER VERWALTEN ──────────────────────────────────────────────────
@@ -998,6 +1005,27 @@ def main():
             label = ",  ".join(f"{f:.0f} Hz" for f in freqs) if freqs else "—"
             window["-NOTCH-"].update(label)
             _append_log(window, f"Notch-Filter: {label}")
+
+        # ── AUTO-NOTCH-VORSCHLAG (Erweiterung #4) ─────────────────────────────
+        elif event == "-AUTO-NOTCH-":
+            freq, seconds = values[event]
+            if spectrogram is None:
+                continue            # Fenster weg, Vorschlag verwerfen
+            ans = sg.popup_yes_no(
+                f"{freq:.0f} Hz ist seit {seconds} Sekunden dominant.\n\n"
+                f"Notch-Filter bei {freq:.1f} Hz setzen?",
+                title="Stoerfrequenz erkannt",
+                background_color=_SURF, text_color=_TEXT)
+            accepted = (ans == "Yes")
+            # Antwort zurueck an den Plot-Thread: bei Ja wird der Notch dort
+            # gezeichnet + NotchBank via _on_notch_change/-NOTCH-CHANGED-
+            # aktualisiert; bei Nein/X wird die Frequenz 5 min stummgeschaltet.
+            spectrogram.suggestion_result(freq, accepted)
+            if accepted:
+                _append_log(window, f"Auto-Notch angenommen: {freq:.1f} Hz")
+            else:
+                _append_log(window, f"Auto-Notch abgelehnt: {freq:.1f} Hz "
+                                    f"(5 min kein erneuter Vorschlag)")
 
         # ── METER TICK ────────────────────────────────────────────────────────
         elif event == "-METER-":

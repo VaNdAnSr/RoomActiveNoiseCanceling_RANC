@@ -37,6 +37,7 @@ WICHTIG:
 
 import queue
 import threading
+import time
 import tkinter as tk
 
 import numpy as np
@@ -79,6 +80,15 @@ PEAK_MIN_DB         = -85.0                          # unter dieser Schwelle: ke
 PEAK_LABEL_GAP_HZ   = 14.0                           # min. vertikaler Label-Abstand
 _PEAK_COLOR         = "#ffe08a"                      # hellgelb -- Kontrast zu Notch-Rot
 
+# ── Auto-Notch-Vorschlag (Erweiterung #4) ─────────────────────────────
+PERSIST_TOP_N          = 5       # Frequenz muss unter den Top-5 Peaks der Spalte sein
+PERSIST_FRAC           = 0.80    # ... in mind. 80 % der letzten 30 s (aller N_COLS Spalten)
+PERSIST_MIN_DB_ABOVE   = 6.0     # ... und mind. 6 dB ueber dem Spalten-Median (Rauschboden)
+SUGGEST_COOLDOWN_S     = 30.0    # max. 1 Vorschlag alle 30 s (kein Spam)
+SUGGEST_DECLINE_MUTE_S = 300.0   # abgelehnte Frequenz 5 min nicht erneut vorschlagen
+SUGGEST_PENDING_MAX_S  = 120.0   # Failsafe: haengendes Pending-Flag nach 2 min loesen
+SUGGEST_TOL_HZ         = NOTCH_TOL_HZ   # Mindestabstand zu Notches / abgelehnten Freqs
+
 # Farben passend zum bestehenden Visualizer
 _BG_FIG = "#1a1a2e"
 _BG_AX = "#16213e"
@@ -92,7 +102,7 @@ _SILENCE = np.zeros(HOP, dtype=np.float32)
 class SpectrogramWindow:
     """Scrollendes Vor/Nach-Spektrogramm (2 Panels) in eigenem Fenster/Thread."""
 
-    def __init__(self, on_notch_change=None):
+    def __init__(self, on_notch_change=None, on_auto_suggest=None):
         self._q = queue.Queue(maxsize=QUEUE_MAX)
         # Vorallokierte Sammel-Puffer (kein np.concatenate im Callback).
         # Nur der Audio-Thread schreibt hier.
@@ -115,6 +125,16 @@ class SpectrogramWindow:
         self._peak_tick = 0
         self._peak_lines = []
         self._peak_texts = []
+        # Auto-Notch-Vorschlag (Erweiterung #4).
+        # on_auto_suggest(freq_hz, seconds) laeuft im PLOT-Thread — der
+        # Callback darf NUR window.write_event_value() aufrufen, nie sg.popup!
+        self.on_auto_suggest = on_auto_suggest
+        self._notch_add_q = queue.Queue()   # GUI-Thread -> Plot-Thread: "Ja"-Notches
+        self._data_cols = 0                 # echte Daten-Spalten seit Reset (Guard)
+        self._last_suggest_t = -1e9         # monotonic des letzten Vorschlags
+        self._suggest_pending = False       # Popup offen -> keine neue Meldung
+        self._suggest_pending_t = 0.0
+        self._declined = {}                 # freq -> monotonic der Ablehnung
 
     # ── Producer-Seite: laeuft im sounddevice-Thread ──────────────────
     @staticmethod
@@ -183,6 +203,35 @@ class SpectrogramWindow:
     def reset(self):
         """BEIDE Anzeigen leeren (z.B. bei neuem START). Threadsicher."""
         self._reset_evt.set()
+
+    def suggestion_result(self, freq, accepted):
+        """Antwort des Nutzers auf einen Auto-Notch-Vorschlag (Erweiterung #4).
+        Laeuft im GUI-MAIN-Thread. Threadsicher:
+          - accepted: Frequenz via Queue an den Plot-Thread (der als einziger
+            _notch_freqs/Artists anfassen darf). Ist das Fenster geschlossen
+            (kein Plot-Thread), wird die Liste direkt mutiert — racefrei,
+            weil dann niemand sonst schreibt; _run() zeichnet beim Reopen neu.
+          - declined: nur Dict-Write (GIL-atomar), Plot-Thread liest.
+        """
+        self._suggest_pending = False
+        f = round(float(freq), 1)
+        if accepted:
+            if self._running:
+                self._notch_add_q.put(f)
+            else:
+                self._add_notch_direct(f)
+        else:
+            self._declined[f] = time.monotonic()
+
+    def _add_notch_direct(self, f):
+        """NUR aufrufen, wenn der Plot-Thread NICHT laeuft (Fenster zu).
+        Keine Artists anfassen — die existieren ohne Fenster nicht."""
+        if any(abs(nf - f) <= NOTCH_TOL_HZ for nf in self._notch_freqs):
+            return
+        if len(self._notch_freqs) >= NOTCH_MAX:
+            self._notch_freqs.pop(0)
+        self._notch_freqs.append(f)
+        self._notify_notch_change()
 
     # ── Consumer-Seite: eigener Daemon-Thread ─────────────────────────
     def _run(self):
@@ -286,6 +335,7 @@ class SpectrogramWindow:
             self._peak_lines.append(ln)
             self._peak_texts.append(tx)
         self._peak_tick = 0
+        self._data_cols = 0     # Z frisch alloziert -> Persistenz-Historie leer
 
         # Klick-Handler: Frequenz im linken Panel anklicken -> Notch togglen.
         # Der mpl-Event feuert im Tk-mainloop DIESES Threads (Plot-Thread).
@@ -365,6 +415,21 @@ class SpectrogramWindow:
         self._canvas.draw_idle()
         self._notify_notch_change()
 
+    def _apply_notch_add(self, f):
+        """Bestaetigten Auto-Notch-Vorschlag anwenden (Plot-Thread).
+        Gleiche Regeln wie der Add-Zweig von _on_click."""
+        f = round(float(np.clip(f, FREQ_MIN + 2.0, FREQ_MAX - 2.0)), 1)
+        if any(abs(nf - f) <= NOTCH_TOL_HZ for nf in self._notch_freqs):
+            return                          # existiert inzwischen schon
+        if len(self._notch_freqs) >= NOTCH_MAX:
+            oldest = self._notch_freqs.pop(0)
+            self._erase_notch(oldest)
+        self._notch_freqs.append(f)
+        self._draw_notch(f)
+        self._update_peaks()
+        self._canvas.draw_idle()
+        self._notify_notch_change()
+
     # ── Peak-Marker (Erweiterung #3) — alles im Plot-Thread ──────────
     def _update_peaks(self):
         """Die PEAK_COUNT dominantesten Frequenzen im EINGANG markieren.
@@ -413,6 +478,82 @@ class SpectrogramWindow:
                 ln.set_visible(False)
                 tx.set_visible(False)
 
+    # ── Auto-Notch-Vorschlag (Erweiterung #4) — alles im Plot-Thread ─────
+    def _refine_freq(self, idx, avg_db):
+        """Parabel-Interpolation um den Peak-Bin. FFT-Bins sind ~5.4 Hz
+        breit, der Notch (Q=30) bei 50 Hz aber nur ~1.7 Hz — ohne
+        Interpolation kann der Notch die echte Linie (z.B. 50.0 Hz zwischen
+        Bin 48.4 und 53.8) komplett verfehlen."""
+        if idx <= 0 or idx >= len(self._f_bins) - 1:
+            return float(self._f_bins[idx])
+        l, c, r = float(avg_db[idx - 1]), float(avg_db[idx]), float(avg_db[idx + 1])
+        denom = l - 2.0 * c + r
+        if abs(denom) < 1e-9:
+            return float(self._f_bins[idx])
+        delta = float(np.clip(0.5 * (l - r) / denom, -0.5, 0.5))
+        df = self._f_bins[1] - self._f_bins[0]
+        return float(self._f_bins[idx] + delta * df)
+
+    def _check_persistent(self):
+        """Persistente Stoerlinien im EINGANG finden und (max. alle 30 s)
+        einen Vorschlag an den GUI-Thread melden. Kosten: Median + Partition
+        ueber ~89x258 floats — deutlich unter 1 ms, laeuft ~1x pro Sekunde."""
+        if self.on_auto_suggest is None:
+            return
+        now = time.monotonic()
+        if self._suggest_pending:
+            # Failsafe: verlorenes Event darf Vorschlaege nicht ewig blocken
+            if now - self._suggest_pending_t > SUGGEST_PENDING_MAX_S:
+                self._suggest_pending = False
+            return
+        if self._data_cols < N_COLS:            # noch keine vollen 30 s Daten
+            return
+        if now - self._last_suggest_t < SUGGEST_COOLDOWN_S:
+            return
+
+        Z = self._Z_in                           # (n_freq, N_COLS)
+        # Kriterium 1: mind. 6 dB ueber dem Median-Rauschboden der Spalte
+        med = np.median(Z, axis=0)
+        loud = Z >= (med[None, :] + PERSIST_MIN_DB_ABOVE)
+        # Kriterium 2: unter den Top-5 Peaks der Spalte
+        kth = np.partition(Z, -PERSIST_TOP_N, axis=0)[-PERSIST_TOP_N, :]
+        hit = loud & (Z >= kth[None, :])
+        # +-1-Bin-Dilatation entlang der Frequenzachse: eine stabile Linie
+        # darf zwischen zwei Nachbar-Bins (Bin-Breite ~5.4 Hz) wackeln,
+        # ohne die 80%-Persistenz zu reissen.
+        hit_d = hit.copy()
+        hit_d[1:, :] |= hit[:-1, :]
+        hit_d[:-1, :] |= hit[1:, :]
+        frac = hit_d.mean(axis=1)                # Persistenz-Anteil je Bin
+
+        cand = np.where(frac >= PERSIST_FRAC)[0]
+        if cand.size == 0:
+            return
+
+        avg_db = Z.mean(axis=1)
+        cand = cand[np.argsort(avg_db[cand])[::-1]]   # lauteste zuerst
+        declined = [f for f, t in self._declined.items()
+                    if now - t < SUGGEST_DECLINE_MUTE_S]
+        for idx in cand:
+            f0 = float(self._f_bins[idx])
+            if not (FREQ_MIN + 2.0 <= f0 <= FREQ_MAX - 2.0):
+                continue
+            # nur Frequenzen OHNE bestehenden Notch vorschlagen
+            if any(abs(nf - f0) <= SUGGEST_TOL_HZ for nf in self._notch_freqs):
+                continue
+            if any(abs(d - f0) <= SUGGEST_TOL_HZ for d in declined):
+                continue
+            f_ref = round(self._refine_freq(idx, avg_db), 1)
+            seconds = int(round(frac[idx] * TIME_SPAN_S))
+            self._suggest_pending = True
+            self._suggest_pending_t = now
+            self._last_suggest_t = now
+            try:
+                self.on_auto_suggest(f_ref, seconds)
+            except Exception:
+                self._suggest_pending = False    # Callback-Fehler nie fatal
+            return                               # max. 1 Vorschlag pro Check
+
     def _column(self, ring):
         """Eine Spektrogramm-Spalte aus dem uebergebenen Ring berechnen."""
         spec = np.abs(np.fft.rfft(ring * self._win))[self._mask]
@@ -437,6 +578,7 @@ class SpectrogramWindow:
             self._ring_in[:] = 0.0
             self._ring_out[:] = 0.0
             self._peak_tick = 0
+            self._data_cols = 0     # Persistenz-Historie ist mit Z geleert
             for ln, tx in zip(self._peak_lines, self._peak_texts):
                 ln.set_visible(False)
                 tx.set_visible(False)
@@ -448,6 +590,14 @@ class SpectrogramWindow:
             self._quad_in.set_array(self._Z_in.ravel())
             self._quad_out.set_array(self._Z_out.ravel())
             self._canvas.draw_idle()
+
+        # Auto-Notch (Erweiterung #4): vom GUI-Thread bestaetigte Vorschlaege
+        while True:
+            try:
+                fnew = self._notch_add_q.get_nowait()
+            except queue.Empty:
+                break
+            self._apply_notch_add(fnew)
 
         updated = False
         while True:
@@ -466,12 +616,14 @@ class SpectrogramWindow:
             self._Z_out[:, :-1] = self._Z_out[:, 1:]
             self._Z_out[:, -1] = self._column(self._ring_out)
             updated = True
+            self._data_cols = min(N_COLS, self._data_cols + 1)
 
         if updated:
             self._peak_tick += 1
             if self._peak_tick >= PEAK_UPDATE_TICKS:
                 self._peak_tick = 0
                 self._update_peaks()
+                self._check_persistent()    # Auto-Notch (Erweiterung #4)
             self._quad_in.set_array(self._Z_in.ravel())
             self._quad_out.set_array(self._Z_out.ravel())
             self._canvas.draw_idle()
