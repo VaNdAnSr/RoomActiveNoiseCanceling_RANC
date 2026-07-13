@@ -88,3 +88,11 @@ CLASSIFIER_MAX_MOD_RATE = 3.0
 CLASSIFIER_QUIET_DBFS          = -55.0  # ab hier gilt "leises Signal"
 CLASSIFIER_QUIET_MIN_BASS_RATIO = 0.40  # gelockerte Bass-Schwelle
 CLASSIFIER_QUIET_LOW_BASS_FRAC  = 0.60  # 20-80 Hz Anteil innerhalb 20-200 Hz
+
+# ── Session-Recording (Erweiterung #6) ────────────────────────────────
+# PNG-Export des Spektrogramms. RECORDINGS_DIR liegt NEBEN anc_projekt
+# (C:\Users\mathi\Projekte\RANC\recordings) — wird beim Speichern
+# automatisch angelegt.
+RECORDINGS_DIR       = os.path.join(os.path.dirname(_DIR), "recordings")
+SPECTRO_SAVE_DPI     = 150     # 12.5 x 4.6 Zoll Figure -> 1875 x 690 px
+AUTO_SAVE_INTERVAL_S = 300.0   # Daueraufnahme: alle 5 Minuten

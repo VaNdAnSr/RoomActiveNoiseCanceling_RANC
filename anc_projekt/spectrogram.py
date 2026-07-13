@@ -35,10 +35,12 @@ WICHTIG:
   bereits in einem eigenen Thread. Hier ausschliesslich die OO-API.
 """
 
+import os
 import queue
 import threading
 import time
 import tkinter as tk
+from datetime import datetime
 
 import numpy as np
 from matplotlib.figure import Figure
@@ -102,7 +104,7 @@ _SILENCE = np.zeros(HOP, dtype=np.float32)
 class SpectrogramWindow:
     """Scrollendes Vor/Nach-Spektrogramm (2 Panels) in eigenem Fenster/Thread."""
 
-    def __init__(self, on_notch_change=None, on_auto_suggest=None):
+    def __init__(self, on_notch_change=None, on_auto_suggest=None, on_saved=None):
         self._q = queue.Queue(maxsize=QUEUE_MAX)
         # Vorallokierte Sammel-Puffer (kein np.concatenate im Callback).
         # Nur der Audio-Thread schreibt hier.
@@ -143,6 +145,16 @@ class SpectrogramWindow:
         self._band_dirty = threading.Event()
         self._band_lines = []      # [lo_in, hi_in, lo_out, hi_out] — gerade Indizes = low
         self._band_label = None
+
+        # Session-Recording (Erweiterung #6): PNG-Export.
+        # on_saved(msg, ok) laeuft im PLOT-Thread — der Callback darf NUR
+        # window.write_event_value() aufrufen, nie sg.popup!
+        # savefig() laeuft AUSSCHLIESSLICH im Plot-Thread (Button-Callback
+        # und _tick teilen sich den mainloop -> kein Race mit draw_idle).
+        self.on_saved = on_saved
+        self._save_req = threading.Event()   # GUI-MAIN-Thread -> Plot-Thread
+        self._autosave_enabled = False       # ueberlebt Fenster-Reopen
+        self._last_autosave = 0.0            # time.monotonic()
 
     # ── Producer-Seite: laeuft im sounddevice-Thread ──────────────────
     @staticmethod
@@ -239,6 +251,15 @@ class SpectrogramWindow:
         self._band = (float(low), float(high))
         self._band_dirty.set()
 
+    def request_save(self):
+        """PNG-Export vom GUI-MAIN-Thread anstossen (Hauptfenster-Button).
+        Threadsicher: nur Event setzen — savefig() laeuft ausschliesslich
+        im Plot-Thread (_tick drainiert). -> False wenn Fenster geschlossen."""
+        if not self._running:
+            return False
+        self._save_req.set()
+        return True
+
     def _add_notch_direct(self, f):
         """NUR aufrufen, wenn der Plot-Thread NICHT laeuft (Fenster zu).
         Keine Artists anfassen — die existieren ohne Fenster nicht."""
@@ -251,6 +272,7 @@ class SpectrogramWindow:
 
     # ── Consumer-Seite: eigener Daemon-Thread ─────────────────────────
     def _run(self):
+        self._save_req.clear()   # stale Request aus geschlossener Session verwerfen
         # Frequenzachse / Maske
         freqs = np.fft.rfftfreq(FFT_N, d=1.0 / config.SAMPLE_RATE)
         mask = (freqs >= FREQ_MIN) & (freqs <= FREQ_MAX)
@@ -281,6 +303,7 @@ class SpectrogramWindow:
         # Colorbar, die an MEHRERE Achsen gebunden ist.
         fig = Figure(figsize=(12.5, 4.6), dpi=100, facecolor=_BG_FIG,
                      constrained_layout=True)
+        self._fig = fig          # Erweiterung #6: savefig braucht die Referenz
         ax_in = fig.add_subplot(1, 2, 1)
         ax_out = fig.add_subplot(1, 2, 2, sharey=ax_in)
         self._ax_in, self._ax_out = ax_in, ax_out
@@ -343,6 +366,32 @@ class SpectrogramWindow:
         cbar.ax.tick_params(colors="white")
         cbar.outline.set_edgecolor("#444")
 
+        # Session-Recording (Erweiterung #6): Button-Leiste UNTER dem Plot.
+        # Die Leiste ZUERST packen (side=BOTTOM) — sonst quetscht der
+        # expandierende Canvas sie beim Fenster-Verkleinern weg.
+        bar = tk.Frame(self._root, bg=_BG_FIG)
+        bar.pack(side=tk.BOTTOM, fill=tk.X)
+        tk.Button(
+            bar, text="Als PNG speichern", command=self._save_png,
+            bg="#2a2a45", fg="white",
+            activebackground="#3a3a5a", activeforeground="white",
+            relief=tk.FLAT, padx=10, pady=3,
+        ).pack(side=tk.LEFT, padx=8, pady=4)
+        # BooleanVar MUSS mit master=self._root erzeugt werden (eigene
+        # Tk-Root in diesem Thread!) und wird bei jedem Reopen aus dem
+        # persistenten self._autosave_enabled initialisiert.
+        self._autosave_var = tk.BooleanVar(master=self._root,
+                                           value=self._autosave_enabled)
+        tk.Checkbutton(
+            bar, text="Auto-Save alle 5 min",
+            variable=self._autosave_var, command=self._on_autosave_toggle,
+            bg=_BG_FIG, fg="white", selectcolor=_BG_AX,
+            activebackground=_BG_FIG, activeforeground="white",
+        ).pack(side=tk.LEFT, padx=4)
+        self._save_label = tk.Label(bar, text="", bg=_BG_FIG, fg="#00e872",
+                                    font=("Segoe UI", 8))
+        self._save_label.pack(side=tk.LEFT, padx=10)
+
         self._canvas = FigureCanvasTkAgg(fig, master=self._root)
         self._canvas.get_tk_widget().pack(fill=tk.BOTH, expand=True)
 
@@ -390,6 +439,51 @@ class SpectrogramWindow:
             self._root.destroy()
         except tk.TclError:
             pass
+
+    # ── Session-Recording (Erweiterung #6) — alles im Plot-Thread ────────
+    def _on_autosave_toggle(self):
+        """Checkbutton-Callback (Plot-Thread)."""
+        self._autosave_enabled = bool(self._autosave_var.get())
+        if self._autosave_enabled:
+            # Intervall ab JETZT zaehlen — kein Sofort-Save beim Anhaken
+            self._last_autosave = time.monotonic()
+
+    def _save_png(self, auto=False):
+        """Figure als PNG speichern. NUR im Plot-Thread aufrufen!
+        Laeuft im selben mainloop wie _tick/draw_idle -> kein Renderer-Race,
+        die Z-Arrays sind waehrend des Renderns garantiert konsistent."""
+        ts = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+        path = os.path.join(config.RECORDINGS_DIR, f"ranc_spektrogramm_{ts}.png")
+        try:
+            os.makedirs(config.RECORDINGS_DIR, exist_ok=True)
+            n = 1
+            while os.path.exists(path):     # Kollision in derselben Sekunde
+                path = os.path.join(config.RECORDINGS_DIR,
+                                    f"ranc_spektrogramm_{ts}_{n}.png")
+                n += 1
+            # facecolor EXPLIZIT setzen: aeltere matplotlib-Versionen nehmen
+            # sonst rcParams['savefig.facecolor'] (= weiss) statt der Figure.
+            # KEIN bbox_inches="tight" — das wuerde das nach dem ersten Draw
+            # eingefrorene constrained_layout erneut anfassen.
+            self._fig.savefig(path, dpi=config.SPECTRO_SAVE_DPI,
+                              facecolor=self._fig.get_facecolor())
+            msg = os.path.basename(path)
+            self._save_label.config(
+                text=("Auto-Save: " if auto else "Gespeichert: ") + msg,
+                fg="#00e872")
+            ok = True
+        except Exception as ex:
+            msg = str(ex)
+            try:
+                self._save_label.config(text="Fehler: %s" % ex, fg="#ff3050")
+            except tk.TclError:
+                pass
+            ok = False
+        if self.on_saved is not None:
+            try:
+                self.on_saved(msg, ok)
+            except Exception:
+                pass   # Callback-Fehler duerfen den Plot-Thread nie killen
 
     # ── Notch-Filter: Klick-Interaktion (alles im Plot-Thread) ────────
     def _draw_notch(self, f):
@@ -631,6 +725,16 @@ class SpectrogramWindow:
                 (-TIME_SPAN_S + 0.3, min(hi + 8.0, FREQ_MAX - 10.0)))
             self._band_label.set_text("ANC-Band %.0f-%.0f Hz" % (lo, hi))
             self._canvas.draw_idle()
+
+        # Session-Recording (Erweiterung #6): Requests vom Hauptfenster
+        # + Daueraufnahme. Beides hier — im Plot-Thread, nirgendwo sonst.
+        if self._save_req.is_set():
+            self._save_req.clear()
+            self._save_png()
+        if self._autosave_enabled and \
+                time.monotonic() - self._last_autosave >= config.AUTO_SAVE_INTERVAL_S:
+            self._last_autosave = time.monotonic()
+            self._save_png(auto=True)
 
         # Auto-Notch (Erweiterung #4): vom GUI-Thread bestaetigte Vorschlaege
         while True:

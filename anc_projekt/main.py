@@ -368,6 +368,9 @@ def make_layout(input_list, output_list,
          sg.Button("Spektrogramm", key="Spektrogramm oeffnen", size=(13, 1),
                    button_color=(_TEXT, _MUTE), font=FH, border_width=0,
                    pad=((0, 4), (0, 6))),
+         sg.Button("PNG speichern", key="-SPECTRO-PNG-", size=(13, 1),
+                   button_color=(_TEXT, _MUTE), font=FH, border_width=0,
+                   pad=((0, 4), (0, 6))),
          sg.Button("Muster verwalten", key="Muster verwalten", size=(16, 1),
                    button_color=(_TEXT, _MUTE), font=FH, border_width=0,
                    pad=((0, 0), (0, 6)))],
@@ -561,6 +564,11 @@ def main():
         sg.popup_yes_no() ist hier VERBOTEN (falscher Thread / kein Tk-Kontext
         des Hauptfensters) — nur Event an den Haupt-GUI-Thread weiterreichen."""
         window.write_event_value("-AUTO-NOTCH-", (freq, seconds))
+
+    def _on_spectro_saved(msg, ok):
+        """Laeuft im PLOT-Thread des Spektrogramms, NICHT im GUI-Thread!
+        Nur Event weiterreichen — sg.popup ist hier VERBOTEN."""
+        window.write_event_value("-SPECTRO-SAVED-", (msg, ok))
 
     # BUG-08 fix: DB-Fehler als deutsches Popup, kein Crash
     try:
@@ -1049,11 +1057,32 @@ def main():
         elif event == "Spektrogramm oeffnen":
             if spectrogram is None:
                 spectrogram = SpectrogramWindow(on_notch_change=_on_notch_change,
-                                                on_auto_suggest=_on_auto_suggest)
+                                                on_auto_suggest=_on_auto_suggest,
+                                                on_saved=_on_spectro_saved)
             # Frequenz-Gate (Erweiterung #5): aktuelles Band VOR start()
             # setzen — _run() liest self._band beim Artist-Aufbau.
             spectrogram.set_band(_freq_low, _freq_high)
             spectrogram.start()     # idempotent — laeuft es, passiert nichts
+
+        # ── SPEKTROGRAMM ALS PNG (Erweiterung #6) ─────────────────────────────
+        elif event == "-SPECTRO-PNG-":
+            # request_save() setzt nur ein Event — savefig laeuft im
+            # Plot-Thread. False = Fenster nicht offen.
+            if spectrogram is None or not spectrogram.request_save():
+                sg.popup_error(
+                    "Spektrogramm-Fenster ist nicht geöffnet.\n"
+                    "Bitte zuerst 'Spektrogramm' klicken.",
+                    title="Fehler", background_color=_SURF, text_color=_TEXT)
+
+        elif event == "-SPECTRO-SAVED-":
+            msg, ok = values[event]
+            if ok:
+                window["-STATUS-"].update(f"Gespeichert: {msg}", text_color=_TEXT)
+                _append_log(window, f"Spektrogramm-PNG gespeichert: {msg}")
+            else:
+                window["-STATUS-"].update("PNG-Export fehlgeschlagen",
+                                          text_color="#ff9900")
+                _append_log(window, f"PNG-Export fehlgeschlagen: {msg}")
 
         # ── MUSTER VERWALTEN ──────────────────────────────────────────────────
         elif event == "Muster verwalten":
