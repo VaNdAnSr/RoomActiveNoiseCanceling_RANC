@@ -91,6 +91,22 @@ SUGGEST_DECLINE_MUTE_S = 300.0   # abgelehnte Frequenz 5 min nicht erneut vorsch
 SUGGEST_PENDING_MAX_S  = 120.0   # Failsafe: haengendes Pending-Flag nach 2 min loesen
 SUGGEST_TOL_HZ         = NOTCH_TOL_HZ   # Mindestabstand zu Notches / abgelehnten Freqs
 
+# ── Adaptive Notch (Erweiterung #7) ───────────────────────────────────
+# Checkbox im Hauptfenster: persistente Linien (Erkennung aus Erw. #4)
+# werden OHNE Popup automatisch genotcht, driftende Linien nachgefuehrt,
+# verschwundene nach Hysterese freigegeben. Aller Zustand + Logik lebt
+# im Plot-Thread; der Toggle ist ein GIL-atomares bool.
+ADAPT_ASSOC_HZ     = NOTCH_TOL_HZ  # Kandidat<->Notch: "noch dieselbe Linie"
+ADAPT_RETUNE_HZ    = 1.0    # Drift-Schwelle fuers Nachfuehren. BEWUSST NICHT
+                            # NOTCH_TOL_HZ (8 Hz): der iirnotch (Q=30) hat bei
+                            # 50 Hz nur ~1.7 Hz Bandbreite — 8 Hz Drift laege
+                            # laengst ausserhalb des Notches.
+ADAPT_RETUNE_TICKS = 3      # Drift muss ~3 Checks (~3 s) stabil sein — kein
+                            # Nachjittern auf Parabel-Interpolations-Rauschen
+ADAPT_HOLD_S       = 15.0   # Hysterese: Linie muss >= 15 s nicht mehr
+                            # persistent sein, bevor der Notch faellt
+_ADAPT_COLOR       = "#ff9030"   # orange — adaptive Notches vs. manuelle (rot)
+
 # Farben passend zum bestehenden Visualizer
 _BG_FIG = "#1a1a2e"
 _BG_AX = "#16213e"
@@ -137,6 +153,14 @@ class SpectrogramWindow:
         self._suggest_pending = False       # Popup offen -> keine neue Meldung
         self._suggest_pending_t = 0.0
         self._declined = {}                 # freq -> monotonic der Ablehnung
+        # Adaptive Notch (Erweiterung #7). _adaptive schreibt NUR der
+        # GUI-MAIN-Thread (set_adaptive: bool-Assignment, GIL-atomar),
+        # der Plot-Thread liest es 1x pro Persistenz-Check.
+        # _adaptive_tracks schreibt AUSSCHLIESSLICH der Plot-Thread —
+        # nur adaptiv gesetzte Notches stehen drin, manuelle NIE.
+        self._adaptive = False
+        self._adaptive_was_on = False    # AUS->AN-Flanke (nur Plot-Thread)
+        self._adaptive_tracks = {}       # freq -> {"last_seen": float, "drift_n": int}
         # Frequenz-Gate (Erweiterung #5): aktives ANC-Band. set_band() laeuft
         # im GUI-MAIN-Thread und macht NUR ein Tuple-Assignment (GIL-atomar)
         # + Event; die Linien-Artists fasst ausschliesslich der Plot-Thread
@@ -242,6 +266,24 @@ class SpectrogramWindow:
                 self._add_notch_direct(f)
         else:
             self._declined[f] = time.monotonic()
+
+    def set_adaptive(self, enabled):
+        """Erweiterung #7: Adaptive-Notch-Modus an/aus (GUI-MAIN-Thread).
+        Threadsicher ohne Lock: bool-Assignment ist GIL-atomar; der
+        Plot-Thread pollt das Flag ~1x/s. AUS stoppt nur die Automatik —
+        bereits gesetzte adaptive Notches BLEIBEN (Entfernen per Klick)."""
+        self._adaptive = bool(enabled)
+
+    def is_open(self):
+        """True solange der Plot-Thread laeuft (Fenster offen)."""
+        return self._running
+
+    def dismiss_suggestion(self):
+        """Erweiterung #7: pending #4-Vorschlag verwerfen OHNE den
+        5-min-Decline-Mute (GUI-MAIN-Thread; bool-Write GIL-atomar).
+        Noetig fuer die Race: Vorschlag-Event unterwegs, waehrend der
+        Nutzer den Adaptiv-Modus einschaltet."""
+        self._suggest_pending = False
 
     def set_band(self, low, high):
         """Erweiterung #5: aktive ANC-Bandgrenzen setzen (GUI-MAIN-Thread).
@@ -399,7 +441,7 @@ class SpectrogramWindow:
         # _run() erzeugt Figure/Achsen jedes Mal neu, die Freq-Liste bleibt).
         self._notch_artists = {}
         for f in list(self._notch_freqs):
-            self._draw_notch(f)
+            self._draw_notch(f, adaptive=(f in self._adaptive_tracks))
 
         # Peak-Marker (Erweiterung #3): 3 feste Line+Text-Slots, unsichtbar
         # angelegt -- danach NIE neue Artists, nur set_ydata/set_text/set_visible.
@@ -486,13 +528,14 @@ class SpectrogramWindow:
                 pass   # Callback-Fehler duerfen den Plot-Thread nie killen
 
     # ── Notch-Filter: Klick-Interaktion (alles im Plot-Thread) ────────
-    def _draw_notch(self, f):
-        line_in = self._ax_in.axhline(f, color=_NOTCH_COLOR, lw=1.4, alpha=0.9)
-        line_out = self._ax_out.axhline(f, color=_NOTCH_COLOR, lw=1.4,
+    def _draw_notch(self, f, adaptive=False):
+        color = _ADAPT_COLOR if adaptive else _NOTCH_COLOR
+        label = ("Auto-Notch %.0f Hz" if adaptive else "Notch %.0f Hz") % f
+        line_in = self._ax_in.axhline(f, color=color, lw=1.4, alpha=0.9)
+        line_out = self._ax_out.axhline(f, color=color, lw=1.4,
                                         alpha=0.9, ls="--")
         txt = self._ax_in.text(-TIME_SPAN_S + 0.3, min(f + 6.0, FREQ_MAX - 14.0),
-                               "Notch %.0f Hz" % f,
-                               color=_NOTCH_COLOR, fontsize=7, alpha=0.9)
+                               label, color=color, fontsize=7, alpha=0.9)
         self._notch_artists[f] = [line_in, line_out, txt]
 
     def _erase_notch(self, f):
@@ -526,6 +569,11 @@ class SpectrogramWindow:
         if hit is not None:
             self._notch_freqs.remove(hit)
             self._erase_notch(hit)
+            # Erweiterung #7: adaptiven Notch manuell entfernt -> Track weg
+            # + 5-min-Sperre (_declined), sonst setzt die Automatik ihn
+            # beim naechsten Check (~1 s) sofort wieder.
+            if self._adaptive_tracks.pop(hit, None) is not None:
+                self._declined[hit] = time.monotonic()
         else:
             f = round(f, 1)
             if len(self._notch_freqs) >= NOTCH_MAX:
@@ -538,17 +586,26 @@ class SpectrogramWindow:
         self._canvas.draw_idle()
         self._notify_notch_change()
 
-    def _apply_notch_add(self, f):
-        """Bestaetigten Auto-Notch-Vorschlag anwenden (Plot-Thread).
-        Gleiche Regeln wie der Add-Zweig von _on_click."""
+    def _apply_notch_add(self, f, adaptive=False):
+        """Notch setzen — Erw. #4 (bestaetigter Vorschlag, adaptive=False)
+        und Erw. #7 (adaptive=True). NUR im Plot-Thread.
+        adaptive=True: verdraengt NIE einen bestehenden (evtl. manuellen)
+        Notch — bei vollem Satz passiert nichts; zusaetzlich wird der
+        Notch als adaptiver Track registriert (Drift + Hysterese)."""
         f = round(float(np.clip(f, FREQ_MIN + 2.0, FREQ_MAX - 2.0)), 1)
         if any(abs(nf - f) <= NOTCH_TOL_HZ for nf in self._notch_freqs):
             return                          # existiert inzwischen schon
         if len(self._notch_freqs) >= NOTCH_MAX:
+            if adaptive:
+                return                      # max-3: adaptiv verdraengt NIE
             oldest = self._notch_freqs.pop(0)
             self._erase_notch(oldest)
+            self._adaptive_tracks.pop(oldest, None)   # Track ggf. mit raus
         self._notch_freqs.append(f)
-        self._draw_notch(f)
+        if adaptive:
+            self._adaptive_tracks[f] = {"last_seen": time.monotonic(),
+                                        "drift_n": 0}
+        self._draw_notch(f, adaptive=adaptive)
         self._update_peaks()
         self._canvas.draw_idle()
         self._notify_notch_change()
@@ -617,23 +674,13 @@ class SpectrogramWindow:
         df = self._f_bins[1] - self._f_bins[0]
         return float(self._f_bins[idx] + delta * df)
 
-    def _check_persistent(self):
-        """Persistente Stoerlinien im EINGANG finden und (max. alle 30 s)
-        einen Vorschlag an den GUI-Thread melden. Kosten: Median + Partition
-        ueber ~89x258 floats — deutlich unter 1 ms, laeuft ~1x pro Sekunde."""
-        if self.on_auto_suggest is None:
-            return
-        now = time.monotonic()
-        if self._suggest_pending:
-            # Failsafe: verlorenes Event darf Vorschlaege nicht ewig blocken
-            if now - self._suggest_pending_t > SUGGEST_PENDING_MAX_S:
-                self._suggest_pending = False
-            return
+    def _persistent_candidates(self):
+        """Gemeinsamer Erkennungskern fuer Erw. #4 (Popup) und #7 (adaptiv).
+        NUR im Plot-Thread. -> Liste [(bin_idx, f_verfeinert, frac)],
+        lauteste zuerst; [] solange keine vollen 30 s Historie da sind.
+        Kosten: Median + Partition ueber ~89x258 floats — << 1 ms, ~1x/s."""
         if self._data_cols < N_COLS:            # noch keine vollen 30 s Daten
-            return
-        if now - self._last_suggest_t < SUGGEST_COOLDOWN_S:
-            return
-
+            return []
         Z = self._Z_in                           # (n_freq, N_COLS)
         # Kriterium 1: mind. 6 dB ueber dem Median-Rauschboden der Spalte
         med = np.median(Z, axis=0)
@@ -641,33 +688,50 @@ class SpectrogramWindow:
         # Kriterium 2: unter den Top-5 Peaks der Spalte
         kth = np.partition(Z, -PERSIST_TOP_N, axis=0)[-PERSIST_TOP_N, :]
         hit = loud & (Z >= kth[None, :])
-        # +-1-Bin-Dilatation entlang der Frequenzachse: eine stabile Linie
-        # darf zwischen zwei Nachbar-Bins (Bin-Breite ~5.4 Hz) wackeln,
-        # ohne die 80%-Persistenz zu reissen.
+        # +-1-Bin-Dilatation: stabile Linie darf zwischen Nachbar-Bins
+        # (~5.4 Hz) wackeln, ohne die 80%-Persistenz zu reissen.
         hit_d = hit.copy()
         hit_d[1:, :] |= hit[:-1, :]
         hit_d[:-1, :] |= hit[1:, :]
         frac = hit_d.mean(axis=1)                # Persistenz-Anteil je Bin
-
         cand = np.where(frac >= PERSIST_FRAC)[0]
         if cand.size == 0:
-            return
-
+            return []
         avg_db = Z.mean(axis=1)
         cand = cand[np.argsort(avg_db[cand])[::-1]]   # lauteste zuerst
-        declined = [f for f, t in self._declined.items()
-                    if now - t < SUGGEST_DECLINE_MUTE_S]
+        out = []
         for idx in cand:
             f0 = float(self._f_bins[idx])
             if not (FREQ_MIN + 2.0 <= f0 <= FREQ_MAX - 2.0):
                 continue
+            out.append((int(idx),
+                        round(self._refine_freq(idx, avg_db), 1),
+                        float(frac[idx])))
+        return out
+
+    def _check_persistent(self, cands):
+        """Erweiterung #4: persistente Linie -> Vorschlag an den GUI-Thread
+        (max. 1 alle 30 s). Erweiterung #7: laeuft der Adaptiv-Modus, ist
+        das Popup KOMPLETT stumm — der adaptive Pfad uebernimmt."""
+        if self.on_auto_suggest is None or self._adaptive:
+            return
+        now = time.monotonic()
+        if self._suggest_pending:
+            # Failsafe: verlorenes Event darf Vorschlaege nicht ewig blocken
+            if now - self._suggest_pending_t > SUGGEST_PENDING_MAX_S:
+                self._suggest_pending = False
+            return
+        if now - self._last_suggest_t < SUGGEST_COOLDOWN_S:
+            return
+        declined = [f for f, t in self._declined.items()
+                    if now - t < SUGGEST_DECLINE_MUTE_S]
+        for _idx, f_ref, frac in cands:
             # nur Frequenzen OHNE bestehenden Notch vorschlagen
-            if any(abs(nf - f0) <= SUGGEST_TOL_HZ for nf in self._notch_freqs):
+            if any(abs(nf - f_ref) <= SUGGEST_TOL_HZ for nf in self._notch_freqs):
                 continue
-            if any(abs(d - f0) <= SUGGEST_TOL_HZ for d in declined):
+            if any(abs(d - f_ref) <= SUGGEST_TOL_HZ for d in declined):
                 continue
-            f_ref = round(self._refine_freq(idx, avg_db), 1)
-            seconds = int(round(frac[idx] * TIME_SPAN_S))
+            seconds = int(round(frac * TIME_SPAN_S))
             self._suggest_pending = True
             self._suggest_pending_t = now
             self._last_suggest_t = now
@@ -676,6 +740,109 @@ class SpectrogramWindow:
             except Exception:
                 self._suggest_pending = False    # Callback-Fehler nie fatal
             return                               # max. 1 Vorschlag pro Check
+
+    # ── Adaptive Notch (Erweiterung #7) — alles im Plot-Thread ───────────
+    def _check_adaptive(self, cands):
+        """Adaptiver Modus: Tracks refreshen, Drift nachfuehren, Hysterese
+        auswerten, neue Linien notchen. cands aus _persistent_candidates()."""
+        now = time.monotonic()
+        if not self._adaptive:
+            self._adaptive_was_on = False
+            return
+        if not self._adaptive_was_on:
+            # AUS->AN-Flanke: Hysterese-Uhr neu aufziehen, sonst fliegen
+            # Notches aus einer aelteren Session beim ersten Check sofort.
+            self._adaptive_was_on = True
+            for tr in self._adaptive_tracks.values():
+                tr["last_seen"] = now
+                tr["drift_n"] = 0
+        if self._data_cols < N_COLS:
+            # Historie unvollstaendig (nach START/Reset): cands ist leer,
+            # ohne dieses Gate wuerde die Hysterese ALLE adaptiven Notches
+            # in der 30-s-Auffuellphase faelschlich entfernen.
+            return
+
+        # 0) Verwaiste Tracks (Notch extern entfernt/evicted) entsorgen
+        for nf in list(self._adaptive_tracks):
+            if nf not in self._notch_freqs:
+                del self._adaptive_tracks[nf]
+
+        # 1) Bestehende adaptive Notches: naechstliegenden Kandidaten im
+        #    Zuordnungsfenster suchen. IMMER min |df| — die Dilatation kann
+        #    Nachbar-Bins derselben Linie als eigene Kandidaten liefern;
+        #    "erster Treffer" wuerde daraus Phantom-Drift von ~5 Hz machen.
+        claimed = set()
+        for nf in list(self._adaptive_tracks):
+            tr = self._adaptive_tracks[nf]
+            best, best_d = None, ADAPT_ASSOC_HZ + 1.0
+            for ci, (_idx, f_ref, _frac) in enumerate(cands):
+                d = abs(f_ref - nf)
+                if ci not in claimed and d <= ADAPT_ASSOC_HZ and d < best_d:
+                    best, best_d = ci, d
+            if best is None:
+                # Linie aktuell nicht persistent -> Hysterese laeuft
+                tr["drift_n"] = 0
+                if now - tr["last_seen"] >= ADAPT_HOLD_S:
+                    self._adaptive_remove(nf)
+                continue
+            claimed.add(best)
+            tr["last_seen"] = now
+            f_ref = cands[best][1]
+            if abs(f_ref - nf) > ADAPT_RETUNE_HZ:
+                tr["drift_n"] += 1
+                if tr["drift_n"] >= ADAPT_RETUNE_TICKS:
+                    self._adaptive_retune(nf, f_ref)
+            else:
+                tr["drift_n"] = 0
+
+        # 2) Neue persistente Linien -> Notch OHNE Popup setzen
+        declined = [f for f, t in self._declined.items()
+                    if now - t < SUGGEST_DECLINE_MUTE_S]
+        for ci, (_idx, f_ref, _frac) in enumerate(cands):
+            if ci in claimed:
+                continue                     # gehoert zu einem Track
+            if len(self._notch_freqs) >= NOTCH_MAX:
+                break                        # Satz voll — NIE verdraengen
+            if any(abs(nf - f_ref) <= NOTCH_TOL_HZ for nf in self._notch_freqs):
+                continue                     # von (manuellem) Notch abgedeckt
+            if any(abs(d - f_ref) <= SUGGEST_TOL_HZ for d in declined):
+                continue                     # kuerzlich manuell entfernt
+            self._apply_notch_add(f_ref, adaptive=True)
+
+    def _adaptive_remove(self, nf):
+        """Adaptiven Notch nach abgelaufener Hysterese entfernen."""
+        self._adaptive_tracks.pop(nf, None)
+        if nf not in self._notch_freqs:
+            return
+        self._notch_freqs.remove(nf)
+        self._erase_notch(nf)
+        self._update_peaks()
+        self._canvas.draw_idle()
+        self._notify_notch_change()
+
+    def _adaptive_retune(self, old, new):
+        """Adaptiven Notch nachfuehren: Frequenz in-place ersetzen —
+        Position in _notch_freqs (= Alter fuer Eviction) bleibt erhalten."""
+        new = round(float(np.clip(new, FREQ_MIN + 2.0, FREQ_MAX - 2.0)), 1)
+        tr = self._adaptive_tracks.pop(old, None)
+        if tr is None or old not in self._notch_freqs:
+            return
+        if any(abs(nf - new) <= NOTCH_TOL_HZ
+               for nf in self._notch_freqs if nf != old):
+            # Ziel-Frequenz laege in der Toleranz eines ANDEREN Notches:
+            # alten schlicht entfernen — der andere deckt die Linie ab.
+            self._notch_freqs.remove(old)
+            self._erase_notch(old)
+        else:
+            self._notch_freqs[self._notch_freqs.index(old)] = new
+            self._erase_notch(old)
+            self._draw_notch(new, adaptive=True)
+            tr["last_seen"] = time.monotonic()
+            tr["drift_n"] = 0
+            self._adaptive_tracks[new] = tr
+        self._update_peaks()
+        self._canvas.draw_idle()
+        self._notify_notch_change()
 
     def _column(self, ring):
         """Eine Spektrogramm-Spalte aus dem uebergebenen Ring berechnen."""
@@ -768,7 +935,9 @@ class SpectrogramWindow:
             if self._peak_tick >= PEAK_UPDATE_TICKS:
                 self._peak_tick = 0
                 self._update_peaks()
-                self._check_persistent()    # Auto-Notch (Erweiterung #4)
+                cands = self._persistent_candidates()
+                self._check_adaptive(cands)      # Erw. #7 (no-op wenn aus)
+                self._check_persistent(cands)    # Erw. #4 (stumm wenn #7 an)
             self._quad_in.set_array(self._Z_in.ravel())
             self._quad_out.set_array(self._Z_out.ravel())
             self._canvas.draw_idle()

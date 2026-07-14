@@ -229,7 +229,8 @@ def _sec(title):
 def make_layout(input_list, output_list,
                 default_input=None, default_output=None,
                 default_gain=1, default_wide=False,
-                default_flow=None, default_fhigh=None):
+                default_flow=None, default_fhigh=None,
+                default_adaptive=False):
     F  = ("Segoe UI", 9)
     FB = ("Segoe UI", 9, "bold")
     FH = ("Segoe UI", 8)
@@ -353,7 +354,10 @@ def make_layout(input_list, output_list,
         [sg.Text("Klassifikator", size=(12, 1), font=F, text_color=_DIM, background_color=_BG),
          sg.Text("—", key="-CLASSIFIER-", font=F, text_color=_TEXT, background_color=_BG)],
         [sg.Text("Notch-Filter", size=(12, 1), font=F, text_color=_DIM, background_color=_BG),
-         sg.Text("—", key="-NOTCH-", font=F, text_color=_TEXT, background_color=_BG)],
+         sg.Text("—", key="-NOTCH-", font=F, text_color=_TEXT, background_color=_BG),
+         sg.Checkbox("Adaptiv", key="-ADAPT-NOTCH-", default=default_adaptive,
+                     enable_events=True, font=FH, background_color=_BG,
+                     text_color=_DIM, pad=((14, 0), (0, 0)))],
         [sg.Multiline("", key="-EVLOG-", size=(65, 4), disabled=True,
                       autoscroll=True, background_color="#08080f",
                       text_color="#404055", font=("Consolas", 8),
@@ -536,6 +540,7 @@ def main():
                                                     config.OUTPUT_DEVICE))
     _saved_gain    = int(_settings.get("mic_gain", 1))
     _saved_wide    = bool(_settings.get("mode_wide", False))
+    _saved_adaptive = bool(_settings.get("adaptive_notch", False))
     _mic_gain      = float(_saved_gain)
     # Frequenz-Gate (Erweiterung #5): letztes Band aus settings.json
     _freq_low  = float(_settings.get("freq_low",  config.FREQ_LOW))
@@ -548,9 +553,15 @@ def main():
         make_layout(input_list, output_list,
                     default_input=_def_in, default_output=_def_out,
                     default_gain=_saved_gain, default_wide=_saved_wide,
-                    default_flow=_freq_low, default_fhigh=_freq_high),
+                    default_flow=_freq_low, default_fhigh=_freq_high,
+                    default_adaptive=_saved_adaptive),
         finalize=True, resizable=False, background_color=_BG,
     )
+
+    # Adaptive Notch (Erweiterung #7): Toggle-Zustand im GUI-Thread spiegeln.
+    # spectrogram kann beim Toggle noch None sein (Fenster nie geoeffnet) —
+    # der Wunsch-Zustand muss das spaetere Oeffnen ueberleben.
+    _adaptive_on = _saved_adaptive
 
     def _on_notch_change(freqs):
         """Laeuft im PLOT-Thread des Spektrogramms, NICHT im GUI-Thread!
@@ -642,6 +653,8 @@ def main():
                     "mode_wide":           bool(values.get("-WIDE-", False)),
                     "freq_low":            float(_freq_low),
                     "freq_high":           float(_freq_high),
+                    "adaptive_notch":      bool(values.get("-ADAPT-NOTCH-",
+                                                           _adaptive_on)),
                 })
             break
 
@@ -1062,6 +1075,7 @@ def main():
             # Frequenz-Gate (Erweiterung #5): aktuelles Band VOR start()
             # setzen — _run() liest self._band beim Artist-Aufbau.
             spectrogram.set_band(_freq_low, _freq_high)
+            spectrogram.set_adaptive(_adaptive_on)   # Erw. #7: Zustand VOR start()
             spectrogram.start()     # idempotent — laeuft es, passiert nichts
 
         # ── SPEKTROGRAMM ALS PNG (Erweiterung #6) ─────────────────────────────
@@ -1127,6 +1141,13 @@ def main():
             freq, seconds = values[event]
             if spectrogram is None:
                 continue            # Fenster weg, Vorschlag verwerfen
+            if _adaptive_on:
+                # Erweiterung #7: Adaptiv wurde eingeschaltet, waehrend der
+                # Vorschlag schon unterwegs war -> Popup unterdruecken.
+                # NICHT suggestion_result(freq, False): das wuerde die
+                # Frequenz 5 min muten und den adaptiven Notch blockieren.
+                spectrogram.dismiss_suggestion()
+                continue
             ans = sg.popup_yes_no(
                 f"{freq:.0f} Hz ist seit {seconds} Sekunden dominant.\n\n"
                 f"Notch-Filter bei {freq:.1f} Hz setzen?",
@@ -1142,6 +1163,21 @@ def main():
             else:
                 _append_log(window, f"Auto-Notch abgelehnt: {freq:.1f} Hz "
                                     f"(5 min kein erneuter Vorschlag)")
+
+        # ── ADAPTIVE NOTCH (Erweiterung #7) ───────────────────────────────────
+        elif event == "-ADAPT-NOTCH-":
+            _adaptive_on = bool(values["-ADAPT-NOTCH-"])
+            if spectrogram is not None:
+                spectrogram.set_adaptive(_adaptive_on)
+            if _adaptive_on:
+                _append_log(window, "Adaptive Notch AN — persistente "
+                                    "Stoerlinien werden automatisch genotcht")
+                if spectrogram is None or not spectrogram.is_open():
+                    _append_log(window, "Hinweis: wirkt erst bei geoeffnetem "
+                                        "Spektrogramm-Fenster")
+            else:
+                _append_log(window, "Adaptive Notch AUS — gesetzte Notches "
+                                    "bleiben, Vorschlags-Popup wieder aktiv")
 
         # ── METER TICK ────────────────────────────────────────────────────────
         elif event == "-METER-":
