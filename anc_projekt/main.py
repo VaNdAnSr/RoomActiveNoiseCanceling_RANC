@@ -29,6 +29,7 @@ from pattern_db import PatternDB
 from pattern_learner import PatternLearner
 from step_predictor import StepPredictor, AntiSignalBuffer
 import noise_classifier as nc
+from event_logger import LOG as event_log
 
 # ── Global state ──────────────────────────────────────────────────────────────
 audio_io: AudioIO = None
@@ -212,6 +213,13 @@ def audio_callback(x_block):
         rise_db = 20.0 * np.log10(max(rms / _prev_rms, 1e-10))
         if rise_db > 20.0:
             _trittschall_count += 1
+            # Erweiterung #13: IMPACT-Metadaten in die Log-Queue.
+            # NUR put_nowait + Block-Kopien — FFT rechnet der GUI-Thread
+            # beim Flush. _tpl_preroll enthaelt hier die 2 Bloecke VOR
+            # diesem (der aktuelle wird erst weiter unten appended).
+            event_log.log_impact(
+                20.0 * np.log10(max(rms, 1e-10)),
+                [b for b in _tpl_preroll] + [x_block.copy()])
             # Erweiterung #16: Impact-Zeitstempel an den Predictor
             # (deque.append + Event.set — non-blocking, GIL-atomar)
             if step_predictor is not None:
@@ -251,21 +259,54 @@ def audio_callback(x_block):
     return y.astype(np.float32)
 
 
+_last_logged_events = 0   # Modulebene, direkt UEBER def log_status()
+
+
 def log_status():
+    """Minuetliches Status-Log (Timer-Thread). Erweiterung #13:
+    `events_delta` = neue Trittschall-Ereignisse SEIT dem letzten Eintrag
+    (frueher: kumulativer Zaehler). Altdatei im alten Format wird einmalig
+    nach anc_log_alt.csv wegrotiert — gemischte Semantik in einer Datei
+    waere eine Auswertungs-Falle."""
+    global _last_logged_events
     if anc_filter is None:
         return
     status = anc_filter.get_status()
-    file_exists = os.path.isfile(config.LOG_FILE)
-    with open(config.LOG_FILE, "a", newline="", encoding="utf-8") as f:
-        writer = csv.writer(f)
-        if not file_exists:
-            writer.writerow(["timestamp", "attenuation_db", "events", "mu"])
-        writer.writerow([
-            datetime.now().isoformat(timespec="seconds"),
-            round(status["attenuation_db"], 2),
-            _trittschall_count,
-            round(status["mu"], 6),
-        ])
+
+    header_needed = True
+    if os.path.isfile(config.LOG_FILE):
+        try:
+            with open(config.LOG_FILE, "r", encoding="utf-8") as f:
+                head = f.readline() + f.readline()
+            if "events_delta" in head:
+                header_needed = False               # schon neues Format
+            else:
+                os.replace(config.LOG_FILE,         # Altformat wegrotieren
+                           config.LOG_FILE.replace(".csv", "_alt.csv"))
+        except OSError:
+            header_needed = False                   # im Zweifel nur anhaengen
+
+    delta = _trittschall_count - _last_logged_events
+    if delta < 0:                # Zaehler wurde bei START zurueckgesetzt
+        delta = _trittschall_count
+    _last_logged_events = _trittschall_count
+
+    try:
+        with open(config.LOG_FILE, "a", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            if header_needed:
+                f.write("# attenuation_db = Konvergenz-Proxy (Filterkonvergenz"
+                        " 0-30), KEIN kalibrierter dB-Daempfungswert\n")
+                writer.writerow(["timestamp", "attenuation_db",
+                                 "events_delta", "mu"])
+            writer.writerow([
+                datetime.now().isoformat(timespec="seconds"),
+                round(status["attenuation_db"], 2),
+                delta,
+                round(status["mu"], 6),
+            ])
+    except OSError:
+        pass                     # Datei gesperrt (Excel) — Eintrag entfaellt
 
 
 # ── Layout ────────────────────────────────────────────────────────────────────
@@ -447,6 +488,9 @@ def make_layout(input_list, output_list,
                    pad=((0, 4), (0, 6))),
          sg.Button("Muster verwalten", key="Muster verwalten", size=(16, 1),
                    button_color=(_TEXT, _MUTE), font=FH, border_width=0,
+                   pad=((0, 4), (0, 6))),
+         sg.Button("Protokoll", key="-EXPORT-LOG-", size=(10, 1),
+                   button_color=(_TEXT, _MUTE), font=FH, border_width=0,
                    pad=((0, 0), (0, 6)))],
     ]
 
@@ -575,6 +619,7 @@ def _redraw_graph(window):
 def main():
     global audio_io, anc_filter, visualizer, spectrogram, pattern_db, pattern_learner
     global _trittschall_count, _log_timer_active, _meter_timer_active, _db_history, _rms_history
+    global _last_logged_events
     global _rec_buffer, _rec_busy, _mic_gain, _mic_check_active, _gate_dbfs
     global _freq_low, _freq_high, _band_pending, _band_last_change
     global _learn_muted, _learn_ui_active
@@ -637,12 +682,13 @@ def main():
     # der Wunsch-Zustand muss das spaetere Oeffnen ueberleben.
     _adaptive_on = _saved_adaptive
 
-    def _on_notch_change(freqs):
+    def _on_notch_change(freqs, source="click"):
         """Laeuft im PLOT-Thread des Spektrogramms, NICHT im GUI-Thread!
         NotchBank.set_freqs ist lock-frei (Slot-Swap); das GUI-Label darf
-        aus fremden Threads NUR via write_event_value aktualisiert werden."""
+        aus fremden Threads NUR via write_event_value aktualisiert werden.
+        source (Erw. #13): click | auto | adaptive | learn."""
         _notch_bank.set_freqs(freqs)
-        window.write_event_value("-NOTCH-CHANGED-", list(freqs))
+        window.write_event_value("-NOTCH-CHANGED-", (list(freqs), source))
 
     def _on_auto_suggest(freq, seconds):
         """Laeuft im PLOT-Thread des Spektrogramms, NICHT im GUI-Thread!
@@ -730,6 +776,8 @@ def main():
             t.daemon = True
             t.start()
 
+    _last_notch_freqs = []   # Erweiterung #13: Diff-Basis fuer NOTCH_ADD/REMOVE
+
     while True:
         event, values = window.read(timeout=500)
 
@@ -748,6 +796,8 @@ def main():
             if spectrogram is not None:
                 spectrogram.set_band(_freq_low, _freq_high)      # Gate-Zone nachziehen
             _append_log(window, f"ANC-Band: {_freq_low:.0f}-{_freq_high:.0f} Hz")
+            event_log.log("BAND_CHANGE", freq_hz=round(_freq_low, 1),
+                          extra=f"high={_freq_high:.0f}Hz")
 
         if event in (sg.WIN_CLOSED, None):
             # Settings beim Schließen speichern (values enthält letzte Widget-Zustände)
@@ -807,6 +857,7 @@ def main():
                 )
                 anc_filter.start()
                 _trittschall_count = 0
+                _last_logged_events = 0             # Erw. #13: Delta-Basis fuer log_status()
                 _db_history.clear()
                 _rms_history.clear()
                 if spectrogram is not None:          # NEU: Anzeige leeren
@@ -872,6 +923,11 @@ def main():
                         # Laeuft im _tpl_worker-Thread — kein sg.* hier!
                         if step_predictor is not None:
                             step_predictor.set_template(pid, name, wf, mean_ms)
+                        event_log.log("PATTERN_MATCH", quelle="schritt",
+                                      pattern_id=pid, muster_name=name,
+                                      wert_ms=(round(float(mean_ms), 1)
+                                               if mean_ms else None),
+                                      extra=f"score={score:.2f}")
                         window.write_event_value("-FOOTSTEP-MATCH-", (name, score))
 
                     def _on_footstep_saved(pid, name):
@@ -883,6 +939,9 @@ def main():
                     pattern_learner = None
                     step_predictor = None
 
+                event_log.log("ANC_START",
+                              extra=f"band={freq_low:.0f}-{freq_high:.0f}Hz;"
+                                    f"gate={_gate_dbfs:.0f}dBFS")
                 window["-DOT-"].update(text_color=_GRN)
                 # Host-Modus anzeigen; bei WASAPI-Exclusive-Fehlschlag deutsche Warnung
                 if audio_io.fallback_warning:
@@ -906,6 +965,7 @@ def main():
 
         # ── STOP ──────────────────────────────────────────────────────────────
         elif event == "STOP":
+            event_log.log("ANC_STOP")
             # Lernmodus (Erweiterung #8): STOP bricht eine laufende
             # Lernphase ab — ohne Audio-Stream gibt es nichts zu lernen.
             # cancel_learning() -> Plot-Thread feuert -LEARN-DONE-
@@ -1246,9 +1306,29 @@ def main():
                 continue
             show_pattern_manager(pattern_db, window)
 
+        # ── LAERMPROTOKOLL EXPORT (Erweiterung #13) ───────────────────────────
+        elif event == "-EXPORT-LOG-":
+            event_log.flush()                        # letzte 250 ms mitnehmen
+            if os.path.isfile(config.EVENTS_FILE):
+                try:
+                    os.startfile(config.EVENTS_FILE)     # Standard-App (Excel)
+                    _append_log(window,
+                                f"Laermprotokoll geoeffnet: {config.EVENTS_FILE}")
+                except OSError:
+                    sg.popup(f"Protokoll-Datei:\n\n{config.EVENTS_FILE}",
+                             title="Laermprotokoll",
+                             background_color=_SURF, text_color=_TEXT)
+            else:
+                sg.popup("Noch keine Ereignisse protokolliert.\n\n"
+                         f"Die Datei wird angelegt unter:\n{config.EVENTS_FILE}",
+                         title="Laermprotokoll",
+                         background_color=_SURF, text_color=_TEXT)
+
         # ── PATTERN CALLBACKS ─────────────────────────────────────────────────
         elif event == "-PATTERN_MATCH-":
             name, score = values[event]
+            event_log.log("PATTERN_MATCH", quelle="bass", muster_name=name,
+                          extra=f"score={score:.2f}")
             window["-PATTERN-"].update(f"{name}  ({score:.0%})")
             window["-STATUS-"].update(f"Muster geladen: {name}", text_color=_TEXT)
             _append_log(window, f"Muster erkannt: {name} ({score:.0%})")
@@ -1283,10 +1363,22 @@ def main():
 
         # ── NOTCH-FILTER (Erweiterung #2) ─────────────────────────────────────
         elif event == "-NOTCH-CHANGED-":
-            freqs = values[event]
+            freqs, notch_src = values[event]
             label = ",  ".join(f"{f:.0f} Hz" for f in freqs) if freqs else "—"
             window["-NOTCH-"].update(label)
             _append_log(window, f"Notch-Filter: {label}")
+            # Erweiterung #13: Diff alt/neu -> ADD/REMOVE-Ereignisse.
+            # Beim Lernmodus (Satz-Ersetzung) entstehen so korrekt
+            # n REMOVEs + m ADDs in einem Rutsch.
+            for f in freqs:
+                if f not in _last_notch_freqs:
+                    event_log.log("NOTCH_ADD", freq_hz=round(f, 1),
+                                  quelle=notch_src)
+            for f in _last_notch_freqs:
+                if f not in freqs:
+                    event_log.log("NOTCH_REMOVE", freq_hz=round(f, 1),
+                                  quelle=notch_src)
+            _last_notch_freqs = list(freqs)
 
         # ── AUTO-NOTCH-VORSCHLAG (Erweiterung #4) ─────────────────────────────
         elif event == "-AUTO-NOTCH-":
@@ -1377,6 +1469,10 @@ def main():
             freqs, cancelled = values[event]
             was_active = _learn_ui_active
             _reset_learn_ui()
+            if not cancelled:
+                event_log.log("LEARN_DONE",
+                              extra=(";".join(f"{f:.1f}Hz" for f in freqs)
+                                     if freqs else "keine"))
             if cancelled:
                 if was_active:
                     window["-STATUS-"].update("Lernmodus abgebrochen",
@@ -1403,6 +1499,7 @@ def main():
 
         # ── METER TICK ────────────────────────────────────────────────────────
         elif event == "-METER-":
+            event_log.flush()      # Erweiterung #13: Event-Queue -> CSV (nur hier + Cleanup!)
             # Lernmodus (Erweiterung #8) Failsafe: wurde das Spektrogramm-
             # Fenster waehrend der Lernphase geschlossen, stirbt der
             # Plot-Thread und -LEARN-DONE- kommt NIE an — der Mute waere
@@ -1469,6 +1566,7 @@ def main():
     # ── Cleanup ───────────────────────────────────────────────────────────────
     _meter_timer_active = False
     _log_timer_active = False
+    event_log.flush()          # Erweiterung #13: Rest-Events sichern
     try:
         if audio_io and audio_io.is_running():
             audio_io.stop()

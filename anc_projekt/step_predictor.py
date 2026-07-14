@@ -33,6 +33,7 @@ import time
 import numpy as np
 
 import config
+from event_logger import LOG as event_log
 
 
 def _prepare_template(waveform, sample_rate, max_len_samples=None):
@@ -142,6 +143,7 @@ class StepPredictor:
         self._pattern_id = None
 
         self._timer = None
+        self._pred_played = False   # Erw. #13: letzte Prognose wurde abgespielt
 
         self._thread = threading.Thread(target=self._worker, daemon=True)
         self._thread.start()
@@ -271,17 +273,31 @@ class StepPredictor:
                     stride = (float(np.mean(self._intervals))
                               if self._intervals else dt)
                     tol = config.PRED_HIT_TOL_FRAC * stride
+                    dev_ms = round(abs(t - self._predicted_t) * 1000.0, 1)
                     if abs(t - self._predicted_t) <= tol:
                         self._hits += 1
                         self._miss_count = 0
+                        # Erw. #13: nur loggen, wenn wirklich gespielt wurde
+                        # (kein Log-Spam im reinen Beobachtungsmodus).
+                        # event_log.log = queue.put_nowait — unter Lock ok.
+                        if self._pred_played:
+                            event_log.log("PREDICTION_HIT",
+                                          pattern_id=self._pattern_id,
+                                          wert_ms=dev_ms)
                     else:
                         self._miss_count += 1
+                        if self._pred_played:
+                            event_log.log("PREDICTION_MISS",
+                                          pattern_id=self._pattern_id,
+                                          wert_ms=dev_ms)
                         if self._miss_count >= config.PRED_MISS_LIMIT:
+                            self._pred_played = False
                             self._soft_reset_locked()
                             self._last_t = t
                             self._buf.clear()
                             return
                     self._predicted_t = None
+                    self._pred_played = False
                 # Seed-Intervalle sukzessive durch echte ersetzen
                 if self._seeded > 0:
                     self._intervals.popleft()
@@ -344,6 +360,7 @@ class StepPredictor:
             if not self._enabled or not self._running:
                 return
             self._preds += 1
+            self._pred_played = True          # Erw. #13
         self._buf.preload(wf, start_t)
         if self._prime_fn is not None:
             try:

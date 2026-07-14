@@ -362,7 +362,7 @@ class SpectrogramWindow:
         if len(self._notch_freqs) >= NOTCH_MAX:
             self._notch_freqs.pop(0)
         self._notch_freqs.append(f)
-        self._notify_notch_change()
+        self._notify_notch_change("auto")
 
     # ── Consumer-Seite: eigener Daemon-Thread ─────────────────────────
     def _run(self):
@@ -602,11 +602,13 @@ class SpectrogramWindow:
             except (ValueError, NotImplementedError):
                 pass
 
-    def _notify_notch_change(self):
+    def _notify_notch_change(self, source="click"):
+        """source (Erw. #13): click | auto | adaptive | learn — wird bis in
+        die ranc_events.csv durchgereicht (NOTCH_ADD/REMOVE-Quelle)."""
         if self.on_notch_change is None:
             return
         try:
-            self.on_notch_change(list(self._notch_freqs))
+            self.on_notch_change(list(self._notch_freqs), source)
         except Exception:
             pass   # Callback-Fehler duerfen den Plot-Thread nie killen
 
@@ -641,7 +643,7 @@ class SpectrogramWindow:
 
         self._update_peaks()      # Notch geaendert -> Peak-Ausschluss sofort anwenden
         self._canvas.draw_idle()
-        self._notify_notch_change()
+        self._notify_notch_change("click")
 
     def _apply_notch_add(self, f, adaptive=False):
         """Notch setzen — Erw. #4 (bestaetigter Vorschlag, adaptive=False)
@@ -665,7 +667,7 @@ class SpectrogramWindow:
         self._draw_notch(f, adaptive=adaptive)
         self._update_peaks()
         self._canvas.draw_idle()
-        self._notify_notch_change()
+        self._notify_notch_change("adaptive" if adaptive else "auto")
 
     # ── Peak-Marker (Erweiterung #3) — alles im Plot-Thread ──────────
     def _update_peaks(self):
@@ -875,7 +877,7 @@ class SpectrogramWindow:
         self._erase_notch(nf)
         self._update_peaks()
         self._canvas.draw_idle()
-        self._notify_notch_change()
+        self._notify_notch_change("adaptive")
 
     def _adaptive_retune(self, old, new):
         """Adaptiven Notch nachfuehren: Frequenz in-place ersetzen —
@@ -899,7 +901,7 @@ class SpectrogramWindow:
             self._adaptive_tracks[new] = tr
         self._update_peaks()
         self._canvas.draw_idle()
-        self._notify_notch_change()
+        self._notify_notch_change("adaptive")
 
     # ── Lernmodus (Erweiterung #8) — alles im Plot-Thread ────────────────
     def _learn_accumulate(self, cands):
@@ -953,7 +955,7 @@ class SpectrogramWindow:
                     self._draw_notch(f)           # rot = fester Notch, NICHT adaptiv
                 self._update_peaks()
                 self._canvas.draw_idle()
-                self._notify_notch_change()
+                self._notify_notch_change("learn")
         self._learn_clusters = []
         if self.on_learn_done is not None:
             try:
