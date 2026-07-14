@@ -311,6 +311,22 @@ class FxLMSFilter:
         self._blocks_processed = max(self._blocks_processed,
                                      self._warmup_blocks + 1)
 
+    def prime(self):
+        """
+        Erweiterung #16 (Modus A): Filter unmittelbar vor einem vorhergesagten
+        Impact "scharf" stellen — Warmup ueberspringen und Gate-Envelope
+        anheben, damit das Gate beim Eintreffen des Schritts bereits offen
+        ist (der Peak-Hold-Release wuerde sonst 1-2 Bloecke kosten).
+        Nur GIL-atomare Zuweisungen — darf aus Timer-/Hintergrund-Threads
+        aufgerufen werden, NIE aus dem Audio-Callback.
+        Der Transient-Mute (_out_gain) bleibt bewusst unangetastet:
+        Phaseninversion eines Transienten mit ~100 ms Latenz ist schaedlich —
+        die Impuls-Kompensation uebernimmt das Waveform-Template.
+        """
+        self._blocks_processed = max(self._blocks_processed,
+                                     self._warmup_blocks + 1)
+        self._gate_env = max(self._gate_env, self.gate_threshold * 2.0)
+
     # ── Audio-Verarbeitung ─────────────────────────────────────────────────────
 
     def run(self, x_block):

@@ -27,6 +27,7 @@ from visualizer import Visualizer
 from spectrogram import SpectrogramWindow
 from pattern_db import PatternDB
 from pattern_learner import PatternLearner
+from step_predictor import StepPredictor, AntiSignalBuffer
 import noise_classifier as nc
 
 # ── Global state ──────────────────────────────────────────────────────────────
@@ -53,6 +54,18 @@ _rec_busy: bool = False
 _mic_gain: float = 1.0
 _mic_check_active: bool = False
 _gate_dbfs: float = float(config.GATE_THRESHOLD_DBFS)  # aktive Gate-Schwelle (ggf. adaptiv)
+# ── Erweiterung #16: Praediktiver Schritt-ANC ─────────────────────────────
+# _anti_buf lebt auf Modulebene (wie _notch_bank) — der Audio-Callback greift
+# ihn lock-frei; step_predictor wird pro START-Session neu erzeugt.
+_anti_buf = AntiSignalBuffer()
+step_predictor: StepPredictor = None
+_pred_enabled: bool = False
+# Template-Aufnahme-Zustandsmaschine (nur der Audio-Thread schreibt):
+_TPL_CAPTURE_BLOCKS = int(np.ceil(
+    config.TPL_LEN_MS / 1000.0 * config.SAMPLE_RATE / config.BLOCK_SIZE))
+_tpl_preroll: collections.deque = collections.deque(maxlen=config.TPL_PREROLL_BLOCKS)
+_tpl_blocks: list = []
+_tpl_capture_left: int = 0
 # Frequenz-Gate (Erweiterung #5): aktives ANC-Band + Debounce-Zustand.
 # Butterworth erst neu rechnen, wenn der Slider _BAND_DEBOUNCE_S ruhig ist —
 # sonst wird der Bandpass beim Ziehen permanent neu eingeschwungen (Pumpen).
@@ -168,6 +181,7 @@ def device_index_from_selection(selection):
 def audio_callback(x_block):
     global anc_filter, visualizer, spectrogram, pattern_learner, _trittschall_count, _prev_rms
     global _current_input_rms, _mic_gain
+    global _tpl_blocks, _tpl_capture_left
     if anc_filter is None:
         return np.zeros(len(x_block), dtype=np.float32)
     if _mic_gain != 1.0:
@@ -187,6 +201,10 @@ def audio_callback(x_block):
     # Spektrogramm-Ausgangspanel bekommen das gestummte y (ehrliche Anzeige).
     if _learn_muted:
         y = np.zeros(len(x_block), dtype=np.float32)
+    # Erweiterung #16: vorgeladenes Anti-Template phasenrichtig einmischen.
+    # Im Lernmodus (Erweiterung #8) bleibt auch das Template stumm.
+    elif _anti_buf.active():
+        y = _anti_buf.mix_into(y.astype(np.float32), time.monotonic())
 
     rms = float(np.sqrt(np.mean(x_block ** 2)))
     _current_input_rms = rms
@@ -194,7 +212,25 @@ def audio_callback(x_block):
         rise_db = 20.0 * np.log10(max(rms / _prev_rms, 1e-10))
         if rise_db > 20.0:
             _trittschall_count += 1
+            # Erweiterung #16: Impact-Zeitstempel an den Predictor
+            # (deque.append + Event.set — non-blocking, GIL-atomar)
+            if step_predictor is not None:
+                step_predictor.note_impact(time.monotonic())
+            # Template-Aufnahme starten (nicht waehrend laufender Aufnahme)
+            if _tpl_capture_left == 0 and pattern_learner is not None:
+                _tpl_blocks = [b for b in _tpl_preroll]   # Attack-Vorlauf
+                _tpl_capture_left = _TPL_CAPTURE_BLOCKS
     _prev_rms = rms
+
+    # Erweiterung #16: Pre-Roll-Ring + laufende Template-Aufnahme.
+    # Nur list.append/copy — kein FFT, kein Lock, kein DB-Zugriff.
+    _tpl_preroll.append(x_block.copy())
+    if _tpl_capture_left > 0:
+        _tpl_blocks.append(x_block.copy())
+        _tpl_capture_left -= 1
+        if _tpl_capture_left == 0 and pattern_learner is not None:
+            pattern_learner.feed_impact(_tpl_blocks)   # put_nowait
+            _tpl_blocks = []
 
     if pattern_learner is not None:
         status = anc_filter.get_status()
@@ -242,7 +278,7 @@ def make_layout(input_list, output_list,
                 default_input=None, default_output=None,
                 default_gain=1, default_wide=False,
                 default_flow=None, default_fhigh=None,
-                default_adaptive=False):
+                default_adaptive=False, default_pred=False):
     F  = ("Segoe UI", 9)
     FB = ("Segoe UI", 9, "bold")
     FH = ("Segoe UI", 8)
@@ -380,6 +416,11 @@ def make_layout(input_list, output_list,
          sg.Text("0 Ereignisse", key="-TRITT-", font=F, background_color=_BG)],
         [sg.Text("Muster", size=(12, 1), font=F, text_color=_DIM, background_color=_BG),
          sg.Text("—", key="-PATTERN-", font=F, background_color=_BG)],
+        [sg.Text("Schritt-Muster", size=(12, 1), font=F, text_color=_DIM, background_color=_BG),
+         sg.Text("—", key="-PRED-", font=F, background_color=_BG),
+         sg.Checkbox("Prädiktiv", key="-PRED-ON-", default=default_pred,
+                     enable_events=True, font=FH, background_color=_BG,
+                     text_color=_DIM, pad=((14, 0), (0, 0)))],
         [sg.Text("Klassifikator", size=(12, 1), font=F, text_color=_DIM, background_color=_BG),
          sg.Text("—", key="-CLASSIFIER-", font=F, text_color=_TEXT, background_color=_BG)],
         [sg.Text("Notch-Filter", size=(12, 1), font=F, text_color=_DIM, background_color=_BG),
@@ -537,6 +578,7 @@ def main():
     global _rec_buffer, _rec_busy, _mic_gain, _mic_check_active, _gate_dbfs
     global _freq_low, _freq_high, _band_pending, _band_last_change
     global _learn_muted, _learn_ui_active
+    global step_predictor, _pred_enabled
 
     def _append_log(window, msg):
         ts = datetime.now().strftime("%H:%M:%S")
@@ -571,6 +613,8 @@ def main():
     _saved_gain    = int(_settings.get("mic_gain", 1))
     _saved_wide    = bool(_settings.get("mode_wide", False))
     _saved_adaptive = bool(_settings.get("adaptive_notch", False))
+    _pred_saved    = bool(_settings.get("predictive", False))
+    _pred_enabled  = _pred_saved
     _mic_gain      = float(_saved_gain)
     # Frequenz-Gate (Erweiterung #5): letztes Band aus settings.json
     _freq_low  = float(_settings.get("freq_low",  config.FREQ_LOW))
@@ -584,7 +628,7 @@ def main():
                     default_input=_def_in, default_output=_def_out,
                     default_gain=_saved_gain, default_wide=_saved_wide,
                     default_flow=_freq_low, default_fhigh=_freq_high,
-                    default_adaptive=_saved_adaptive),
+                    default_adaptive=_saved_adaptive, default_pred=_pred_saved),
         finalize=True, resizable=False, background_color=_BG,
     )
 
@@ -719,6 +763,7 @@ def main():
                     "freq_high":           float(_freq_high),
                     "adaptive_notch":      bool(values.get("-ADAPT-NOTCH-",
                                                            _adaptive_on)),
+                    "predictive":          bool(values.get("-PRED-ON-", _pred_enabled)),
                 })
             break
 
@@ -810,8 +855,33 @@ def main():
                         if match is not None:
                             af.set_weights(match["weights"])
                     threading.Thread(target=_do_initial_match, daemon=True).start()
+
+                    # ── Erweiterung #16: StepPredictor pro Session ────────
+                    step_predictor = StepPredictor(
+                        _anti_buf,
+                        latency_ms_fn=lambda: (audio_io.output_latency_ms
+                                               if audio_io else
+                                               config.STREAM_LATENCY * 1000.0),
+                        db=pattern_db,
+                        prime_fn=(lambda: anc_filter.prime()
+                                  if anc_filter else None),
+                    )
+                    step_predictor.set_enabled(_pred_enabled)
+
+                    def _on_footstep_matched(pid, name, score, mean_ms, wf):
+                        # Laeuft im _tpl_worker-Thread — kein sg.* hier!
+                        if step_predictor is not None:
+                            step_predictor.set_template(pid, name, wf, mean_ms)
+                        window.write_event_value("-FOOTSTEP-MATCH-", (name, score))
+
+                    def _on_footstep_saved(pid, name):
+                        window.write_event_value("-FOOTSTEP-SAVED-", name)
+
+                    pattern_learner.on_footstep_matched = _on_footstep_matched
+                    pattern_learner.on_footstep_saved = _on_footstep_saved
                 else:
                     pattern_learner = None
+                    step_predictor = None
 
                 window["-DOT-"].update(text_color=_GRN)
                 # Host-Modus anzeigen; bei WASAPI-Exclusive-Fehlschlag deutsche Warnung
@@ -855,6 +925,11 @@ def main():
                     anc_filter.stop()
                 if pattern_learner:
                     pattern_learner.reset()
+                global step_predictor
+                if step_predictor:
+                    step_predictor.stop()
+                    step_predictor = None
+                _anti_buf.clear()
                 window.write_event_value("-STOP_DONE-", None)
 
             threading.Thread(target=_do_stop, daemon=True).start()
@@ -1184,6 +1259,21 @@ def main():
             window["-STATUS-"].update(f"Neues Muster gespeichert: {name}", text_color=_TEXT)
             _append_log(window, f"Neues Muster gespeichert: {name}")
 
+        elif event == "-FOOTSTEP-MATCH-":
+            name, score = values[event]
+            _append_log(window, f"Schrittmuster erkannt: {name} ({score:.0%})")
+
+        elif event == "-FOOTSTEP-SAVED-":
+            _append_log(window, f"Neues Schrittmuster gespeichert: {values[event]}")
+
+        elif event == "-PRED-ON-":
+            _pred_enabled = bool(values["-PRED-ON-"])
+            if step_predictor is not None:
+                step_predictor.set_enabled(_pred_enabled)
+            _append_log(window, "Prädiktiver Modus AN — Templates werden "
+                                "vorausschauend abgespielt" if _pred_enabled
+                        else "Prädiktiver Modus AUS")
+
         elif event == "-PROTECTED-":
             label, reason = values[event]
             color = "#ff9900" if label == nc.SPEECH else "#aa44ff"
@@ -1362,6 +1452,19 @@ def main():
                     elif lbl not in (nc.SPEECH, nc.MUSIC, nc.UNKNOWN):
                         window["-CLASSIFIER-"].update(nc.label_de(lbl),
                                                        text_color=_DIM)
+                if step_predictor is not None:
+                    ps = step_predictor.get_status()
+                    if ps["stride_ms"]:
+                        cv_txt = (f" ±{ps['cv'] * 100:.0f} %"
+                                  if ps["cv"] is not None else "")
+                        name = ps["template_name"] or "Rhythmus"
+                        txt = f"{name} — {ps['stride_ms']:.0f} ms{cv_txt}"
+                        if ps["enabled"] and ps["template_name"]:
+                            txt += f"   {ps['hits']}/{ps['preds']} Treffer"
+                        window["-PRED-"].update(
+                            txt, text_color=_GRN if ps["armed"] else _TEXT)
+                    else:
+                        window["-PRED-"].update("—", text_color=_DIM)
 
     # ── Cleanup ───────────────────────────────────────────────────────────────
     _meter_timer_active = False

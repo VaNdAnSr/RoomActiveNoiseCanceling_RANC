@@ -107,3 +107,33 @@ LEARN_MAX_MIN      = 10     # Slider-Obergrenze
 # aufgetaucht sein, um als Stoerfrequenz zu gelten (gegen Eintagsfliegen).
 LEARN_MIN_HIT_FRAC = 0.25
 LEARN_PROGRESS_S   = 0.5    # Progress-Event-Intervall an die GUI
+
+# ── Prädiktiver Schritt-ANC (Erweiterung #16) ─────────────────────────
+# Timing-Vorhersage
+PRED_MIN_INTERVAL_S    = 0.25   # Refraktärzeit: schnellster plausibler Schritt (~240 BPM);
+                                # darunter = Prellen/Nachhall desselben Aufpralls
+PRED_MAX_INTERVAL_S    = 3.0    # Pause > 3 s -> Predictor-Reset (Konzept-Vorgabe)
+PRED_HISTORY           = 5      # gleitender Mittelwert ueber die letzten 5 Intervalle
+PRED_MIN_INTERVALS     = 2      # Intervalle (= 3 Impacts) bis zur ersten Prognose
+PRED_MAX_CV            = 0.25   # Variationskoeffizient-Schwelle fuer Template-Wiedergabe
+PRED_SAFETY_MS         = 20.0   # Timer feuert so viel FRUEHER (Windows-Tick ~15.6 ms)
+PRED_MISS_LIMIT        = 2      # Fehlprognosen in Folge -> Reset + Wiedergabe-Stopp
+PRED_HIT_TOL_FRAC      = 0.25   # |Ist - Soll| < 25 % des Strides = Treffer
+PRED_LATENCY_OFFSET_MS = 0.0    # manueller Trimm auf audio_io.output_latency_ms
+                                # (bis Erweiterung #14 den echten Roundtrip misst)
+PRED_PERSIST_EVERY     = 10     # alle N Intervalle Timing-Statistik in die DB schreiben
+
+# Waveform-Template
+TPL_LEN_MS             = 200.0  # Aufnahmelaenge ab Onset
+TPL_PREROLL_BLOCKS     = 2      # Bloecke VOR dem Onset mitschneiden (Attack)
+TPL_GAIN               = 0.5    # Wiedergabe-Amplitude (Sicherheitsfaktor, s. Plan E3)
+TPL_MAX_STRIDE_FRAC    = 0.6    # Wiedergabe-Laenge <= 60 % des Schrittabstands
+TPL_FADE_IN_MS         = 5.0
+TPL_FADE_OUT_MS        = 10.0
+TPL_EMA_ALPHA          = 0.3    # Template-Drift (Konzept: EMA alle 10 Schritte)
+TPL_EMA_EVERY          = 10
+TPL_MATCH_THRESHOLD    = 0.80   # Fingerprint-Score fuer Schrittmuster (Impulse
+                                # streuen staerker als stationaerer Bass -> < 0.85)
+TPL_NEW_MIN_IMPACTS    = 3      # so viele konsistente Impulse bis NEUES Muster angelegt wird
+TPL_NEW_SELF_SIM       = 0.80   # Mindest-Selbstaehnlichkeit der Kandidaten untereinander
+FOOTSTEP_NOISE_TYPE    = "footstep_waveform"   # noise_type in patterns-Tabelle

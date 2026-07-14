@@ -82,7 +82,15 @@ class PatternDB:
             )
         """)
         # Migration: add columns to existing DBs that lack them
-        for col, defn in [("noise_type", "TEXT"), ("confidence", "REAL NOT NULL DEFAULT 0.0")]:
+        for col, defn in [
+            ("noise_type", "TEXT"),
+            ("confidence", "REAL NOT NULL DEFAULT 0.0"),
+            # Erweiterung #16 — Praediktiver Schritt-ANC:
+            ("timing_mean_ms", "REAL"),      # mittlerer Schrittabstand
+            ("timing_std_ms",  "REAL"),      # Streuung des Schrittabstands
+            ("waveform_len",   "INTEGER"),   # Template-Laenge in Samples
+            ("waveform_file",  "TEXT"),      # .npy-Pfad des Waveform-Templates
+        ]:
             try:
                 self._conn.execute(f"ALTER TABLE patterns ADD COLUMN {col} {defn}")
             except sqlite3.OperationalError:
@@ -95,7 +103,7 @@ class PatternDB:
         weight_file = os.path.join(WEIGHTS_DIR, f"pattern_{ts}.npy")
         np.save(weight_file, weights.astype(np.float64))
         with self._lock:
-            self._conn.execute(
+            cur = self._conn.execute(
                 """INSERT INTO patterns
                    (name, fingerprint, weight_file, created_at, avg_attenuation,
                     noise_type, confidence)
@@ -105,12 +113,27 @@ class PatternDB:
                  noise_type, round(confidence, 3))
             )
             self._conn.commit()
+            return cur.lastrowid
 
-    def find_best_match(self, fingerprint, threshold=0.85):
+    def find_best_match(self, fingerprint, threshold=0.85,
+                        only_type=None, exclude_type=None):
+        """
+        only_type:    nur Muster dieses noise_type vergleichen (z.B. Footsteps).
+        exclude_type: Muster dieses noise_type ueberspringen (z.B. Footsteps
+                      aus dem regulaeren Stationaer-Matching heraushalten —
+                      deren weight_file enthaelt nur einen Platzhalter-Gain).
+        Beide None -> bisheriges Verhalten (alle Muster).
+        """
+        query = "SELECT id, name, fingerprint, weight_file, noise_type FROM patterns"
+        params = ()
+        if only_type is not None:
+            query += " WHERE noise_type = ?"
+            params = (only_type,)
+        elif exclude_type is not None:
+            query += " WHERE noise_type IS NULL OR noise_type != ?"
+            params = (exclude_type,)
         with self._lock:
-            rows = self._conn.execute(
-                "SELECT id, name, fingerprint, weight_file FROM patterns"
-            ).fetchall()
+            rows = self._conn.execute(query, params).fetchall()
 
         best_score, best_row = 0.0, None
         for row in rows:
@@ -152,6 +175,63 @@ class PatternDB:
             if row:
                 np.save(row["weight_file"], weights.astype(np.float64))
 
+    # ── Erweiterung #16: Timing-Statistik + Waveform-Template ──────────────
+
+    def save_timing_waveform(self, pattern_id, mean_ms, std_ms, waveform_array):
+        """
+        Waveform-Template als separates .npy speichern (NICHT im weight_file —
+        update_weights() wuerde es sonst mit dem Gain-Array ueberschreiben)
+        und Timing-Spalten setzen. Idempotent: ueberschreibt Bestehendes.
+        Rueckgabe: True bei Erfolg.
+        """
+        wf = np.asarray(waveform_array, dtype=np.float64).ravel()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT waveform_file FROM patterns WHERE id = ?", (pattern_id,)
+            ).fetchone()
+            if row is None:
+                return False
+            wf_file = row["waveform_file"] or os.path.join(
+                WEIGHTS_DIR, f"waveform_{pattern_id}.npy")
+            np.save(wf_file, wf)
+            self._conn.execute(
+                """UPDATE patterns SET timing_mean_ms = ?, timing_std_ms = ?,
+                   waveform_len = ?, waveform_file = ? WHERE id = ?""",
+                (round(float(mean_ms), 1), round(float(std_ms), 1),
+                 int(len(wf)), wf_file, pattern_id)
+            )
+            self._conn.commit()
+        return True
+
+    def update_timing(self, pattern_id, mean_ms, std_ms):
+        """Nur die Timing-Statistik aktualisieren (Waveform unangetastet)."""
+        with self._lock:
+            self._conn.execute(
+                "UPDATE patterns SET timing_mean_ms = ?, timing_std_ms = ? WHERE id = ?",
+                (round(float(mean_ms), 1), round(float(std_ms), 1), pattern_id)
+            )
+            self._conn.commit()
+
+    def load_timing_waveform(self, pattern_id):
+        """
+        Rueckgabe: {"timing_mean_ms", "timing_std_ms", "waveform"} oder None
+        (kein Eintrag / keine Waveform / Datei fehlt).
+        """
+        with self._lock:
+            row = self._conn.execute(
+                """SELECT timing_mean_ms, timing_std_ms, waveform_file
+                   FROM patterns WHERE id = ?""", (pattern_id,)
+            ).fetchone()
+        if row is None or not row["waveform_file"]:
+            return None
+        try:
+            wf = np.load(row["waveform_file"])
+        except (FileNotFoundError, ValueError):
+            return None
+        return {"timing_mean_ms": row["timing_mean_ms"],
+                "timing_std_ms":  row["timing_std_ms"],
+                "waveform":       wf}
+
     def list_patterns(self):
         with self._lock:
             return [dict(r) for r in self._conn.execute(
@@ -170,13 +250,16 @@ class PatternDB:
     def delete_pattern(self, pattern_id):
         with self._lock:
             row = self._conn.execute(
-                "SELECT weight_file FROM patterns WHERE id = ?", (pattern_id,)
+                "SELECT weight_file, waveform_file FROM patterns WHERE id = ?",
+                (pattern_id,)
             ).fetchone()
             if row:
-                try:
-                    os.remove(row["weight_file"])
-                except FileNotFoundError:
-                    pass
+                for f in (row["weight_file"], row["waveform_file"]):
+                    if f:
+                        try:
+                            os.remove(f)
+                        except FileNotFoundError:
+                            pass
             self._conn.execute("DELETE FROM patterns WHERE id = ?", (pattern_id,))
             self._conn.commit()
 

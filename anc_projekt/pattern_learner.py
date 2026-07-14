@@ -24,6 +24,9 @@ EARLY_MATCH_THRESHOLD = 0.92
 # fuer Fingerprint/Klassifikation (eine 20-Hz-Periode dauert 50 ms).
 AUDIO_HISTORY_BLOCKS = max(16, int(round(0.1 * config.SAMPLE_RATE / config.BLOCK_SIZE)))
 
+# ── Erweiterung #16: Schrittmuster (Waveform-Templates) ──────────────────
+FOOTSTEP_TYPE = config.FOOTSTEP_NOISE_TYPE
+
 
 class PatternLearner:
     def __init__(self, db: PatternDB):
@@ -49,6 +52,18 @@ class PatternLearner:
         _t = threading.Thread(target=self._fp_worker, daemon=True)
         _t.start()
 
+        # Erweiterung #16: Queue fuer Impact-Rohsignale (Template-Kandidaten).
+        # Audio-Thread steckt fertige Block-Listen rein (put_nowait),
+        # _tpl_worker uebernimmt Klassifikation, Fingerprint, DB — analog
+        # zum _fp_worker-Muster.
+        self.on_footstep_matched = None   # fn(pattern_id, name, score, timing_mean_ms, waveform)
+        self.on_footstep_saved = None     # fn(pattern_id, name)
+        self._tpl_queue = queue.Queue(maxsize=4)
+        self._tpl_seen = {}               # pattern_id -> Impacts seit letztem EMA-Update
+        self._tpl_pending = collections.deque(maxlen=6)  # (fp, raw) unzugeordnete Kandidaten
+        _t2 = threading.Thread(target=self._tpl_worker, daemon=True)
+        _t2.start()
+
     def feed(self, audio_block, weights, attenuation_db):
         """Aus Audio-Thread aufrufen. Nur Block puffern – kein FFT hier."""
         with self._lock:
@@ -61,6 +76,92 @@ class PatternLearner:
             self._fp_queue.put_nowait((snapshot, weights, attenuation_db))
         except queue.Full:
             pass  # Ältere Frames verwerfen wenn Background-Thread nicht mitkommt
+
+    def feed_impact(self, blocks):
+        """
+        Aus dem Audio-Thread: fertig gesammelte Impact-Aufnahme
+        (Pre-Roll + TPL_LEN_MS ab Onset) einreihen. Non-blocking.
+        """
+        try:
+            self._tpl_queue.put_nowait(blocks)
+        except queue.Full:
+            pass  # Kandidat verwerfen wenn der Worker nicht mitkommt
+
+    def _tpl_worker(self):
+        """Background-Thread: Impact klassifizieren, matchen, Template pflegen."""
+        while True:
+            blocks = self._tpl_queue.get()
+            try:
+                self._handle_impact(blocks)
+            except Exception:
+                pass  # Fehler im Hintergrund-Thread nie propagieren
+
+    def _handle_impact(self, blocks):
+        # 1) Nur bass-dominante Impulse (Trittschall) werden Templates.
+        #    classify() liefert fuer genau diese Klasse NUISANCE mit
+        #    Crest > 3 + Bass >= 50 % (noise_classifier.py Regel 2).
+        label, conf, reason = nc.classify(blocks)
+        if label != nc.NUISANCE:
+            return
+        fp = extract_fingerprint(blocks)
+        raw = np.concatenate([np.asarray(b, dtype=np.float64) for b in blocks])
+
+        match = self._db.find_best_match(fp, config.TPL_MATCH_THRESHOLD,
+                                         only_type=FOOTSTEP_TYPE)
+        if match is not None:
+            pid = match["id"]
+            self._db.update_usage(pid, 0.0)
+            tw = self._db.load_timing_waveform(pid)
+            # 2a) EMA-Drift: alle TPL_EMA_EVERY Impacts Template nachziehen
+            cnt = self._tpl_seen.get(pid, 0) + 1
+            self._tpl_seen[pid] = cnt
+            if tw is not None and cnt % config.TPL_EMA_EVERY == 0:
+                a = config.TPL_EMA_ALPHA
+                old = tw["waveform"]
+                new = -raw                          # Phasenumkehr wie beim Anlegen
+                L = min(len(old), len(new))
+                blended = (1.0 - a) * old[:L] + a * new[:L]
+                self._db.save_timing_waveform(
+                    pid, tw["timing_mean_ms"] or 0.0,
+                    tw["timing_std_ms"] or 0.0, blended)
+                tw = {"timing_mean_ms": tw["timing_mean_ms"],
+                      "timing_std_ms": tw["timing_std_ms"],
+                      "waveform": blended}
+            # 2b) Predictor informieren (main.py verbindet den Callback)
+            if tw is not None and self.on_footstep_matched:
+                self.on_footstep_matched(pid, match["name"], match["score"],
+                                         tw["timing_mean_ms"], tw["waveform"])
+            return
+
+        # 3) Kein Match: Kandidaten sammeln, erst nach TPL_NEW_MIN_IMPACTS
+        #    UNTEREINANDER konsistenten Impulsen ein neues Muster anlegen —
+        #    verhindert Einweg-Muster durch Tuerknall/Einzelstoss.
+        self._tpl_pending.append((fp, raw))
+        if len(self._tpl_pending) < config.TPL_NEW_MIN_IMPACTS:
+            return
+        recent = list(self._tpl_pending)[-config.TPL_NEW_MIN_IMPACTS:]
+        fps = [r[0] for r in recent]
+        for i in range(len(fps)):
+            for j in range(i + 1, len(fps)):
+                num = float(np.dot(fps[i], fps[j]))
+                den = float(np.linalg.norm(fps[i]) * np.linalg.norm(fps[j])) + 1e-12
+                if num / den < config.TPL_NEW_SELF_SIM:
+                    return  # noch nicht konsistent genug
+        # Template = phasenumgekehrter Mittelwert der Kandidaten (gleiche Laenge)
+        L = min(len(r[1]) for r in recent)
+        template = -np.mean(np.stack([r[1][:L] for r in recent]), axis=0)
+        mean_fp = np.mean(np.stack(fps), axis=0)
+        n = np.linalg.norm(mean_fp)
+        if n > 1e-9:
+            mean_fp = mean_fp / n
+        name = f"Gang {datetime.now().strftime('%d.%m %H:%M')}"
+        pid = self._db.save_pattern(name, mean_fp, np.array([1.0]), 0.0,
+                                    noise_type=FOOTSTEP_TYPE,
+                                    confidence=round(conf, 3))
+        self._db.save_timing_waveform(pid, 0.0, 0.0, template)
+        self._tpl_pending.clear()
+        if self.on_footstep_saved:
+            self.on_footstep_saved(pid, name)
 
     def _fp_worker(self):
         """Background-Thread: berechnet Fingerprint und prüft Konvergenz."""
@@ -110,7 +211,7 @@ class PatternLearner:
             return None
 
         fp = extract_fingerprint(snapshot)
-        match = self._db.find_best_match(fp, MATCH_THRESHOLD)
+        match = self._db.find_best_match(fp, MATCH_THRESHOLD, exclude_type=FOOTSTEP_TYPE)
         if match:
             with self._lock:
                 self._current_id = match["id"]
@@ -154,7 +255,8 @@ class PatternLearner:
 
         try:
             fp = extract_fingerprint(snapshot)
-            match = self._db.find_best_match(fp, EARLY_MATCH_THRESHOLD)
+            match = self._db.find_best_match(fp, EARLY_MATCH_THRESHOLD,
+                                             exclude_type=FOOTSTEP_TYPE)
         except Exception:
             return None  # Fehler im Hintergrund-Thread nie propagieren
         if match is None:
@@ -214,7 +316,8 @@ class PatternLearner:
                 return ("protected", (label, reason))
             return None
 
-        match = self._db.find_best_match(fingerprint, MATCH_THRESHOLD)
+        match = self._db.find_best_match(fingerprint, MATCH_THRESHOLD,
+                                         exclude_type=FOOTSTEP_TYPE)
         if match:
             self._db.update_usage(match["id"], attenuation_db)
             self._db.update_weights(match["id"], weights)

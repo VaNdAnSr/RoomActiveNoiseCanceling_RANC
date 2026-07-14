@@ -67,6 +67,7 @@ class AudioIO:
         self._fade_samples = int(config.SAMPLE_RATE * config.FADE_MS / 1000.0)
         self._fade_pos = 0
         self.latency_ms = 0.0
+        self.output_latency_ms = 0.0   # Erweiterung #16: nur Ausgaberichtung
         # Aktiver Host-Modus nach start(): "WASAPI Exclusive" | "MME" | "Standard"
         self.host_mode = None
         # Deutsche Warnung wenn der WASAPI-Exclusive-Versuch scheiterte
@@ -154,6 +155,11 @@ class AudioIO:
         self.latency_ms = round(
             (self._stream.latency[0] + self._stream.latency[1]) * 1000.0, 1
         )
+        # Erweiterung #16: Der StepPredictor braucht NUR die Ausgabe-Latenz —
+        # der Block, den der Callback zur Zeit T uebergibt, ist erst
+        # T + Output-Latenz hoerbar. PortAudio-Schaetzwert; via
+        # config.PRED_LATENCY_OFFSET_MS manuell trimmbar.
+        self.output_latency_ms = round(self._stream.latency[1] * 1000.0, 1)
 
     def stop(self):
         if not self._running:
