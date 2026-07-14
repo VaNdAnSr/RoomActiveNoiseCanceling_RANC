@@ -67,6 +67,12 @@ _BAND_MIN_GAP_HZ = 20.0
 # anc_filter wird bei jedem START neu erzeugt, die Notches sollen bleiben.
 _notch_bank = NotchBank()
 
+# Lernmodus (Erweiterung #8): _learn_muted liest der Audio-Callback
+# (GIL-atomares bool) — True = Gegenschall stumm, Filtergewichte laufen
+# intern weiter. _learn_ui_active spiegelt den Button/Progressbar-Zustand.
+_learn_muted: bool = False
+_learn_ui_active: bool = False
+
 # ── Design tokens ─────────────────────────────────────────────────────────────
 _BG    = "#0d0d12"
 _SURF  = "#13131c"
@@ -175,6 +181,12 @@ def audio_callback(x_block):
     # ohne aktive Notches wird x_block ohne Kopie durchgereicht.
     x_nf = _notch_bank.process(x_block)
     y = anc_filter.run(x_nf)
+
+    # Lernmodus (Erweiterung #8): Gegenschall stumm — Filterzustand
+    # (Gewichte, Warmup, zi) laeuft intern normal weiter. Visualizer und
+    # Spektrogramm-Ausgangspanel bekommen das gestummte y (ehrliche Anzeige).
+    if _learn_muted:
+        y = np.zeros(len(x_block), dtype=np.float32)
 
     rms = float(np.sqrt(np.mean(x_block ** 2)))
     _current_input_rms = rms
@@ -309,6 +321,23 @@ def make_layout(input_list, output_list,
          sg.Button("Wiedergeben", key="-PLAY-", size=(13, 1), disabled=True,
                    button_color=(_DIM, _MUTE), font=FH, border_width=0,
                    pad=((0, 0), (2, 0)))],
+
+        _sec("LERNMODUS"),
+        [sg.Text("Dauer", size=(8, 1), font=F, text_color=_DIM, background_color=_BG),
+         sg.Slider(range=(config.LEARN_MIN_MIN, config.LEARN_MAX_MIN),
+                   default_value=config.LEARN_DEFAULT_MIN, resolution=1,
+                   orientation="h", key="-LEARN-DUR-", size=(30, 14),
+                   enable_events=True, font=FH, background_color=_BG),
+         sg.Text(f"{config.LEARN_DEFAULT_MIN} min", key="-LEARN-DUR-LBL-",
+                 size=(6, 1), font=FB, text_color=_GRN, background_color=_BG)],
+        [sg.Button("Lernmodus starten", key="-LEARN-", size=(17, 1),
+                   button_color=(_TEXT, _MUTE), font=FH, border_width=0,
+                   pad=((4, 4), (2, 2))),
+         sg.ProgressBar(100, orientation="h", size=(26, 10), key="-LEARN-PROG-",
+                        bar_color=(_GRN, "#0d0d18"), pad=((0, 6), (2, 2)),
+                        visible=False),
+         sg.Text("", key="-LEARN-STATUS-", size=(12, 1), font=FH,
+                 text_color=_GRN, background_color=_BG)],
 
         [sg.HorizontalSeparator(color=_BORD, pad=((0, 0), (8, 4)))],
 
@@ -507,6 +536,7 @@ def main():
     global _trittschall_count, _log_timer_active, _meter_timer_active, _db_history, _rms_history
     global _rec_buffer, _rec_busy, _mic_gain, _mic_check_active, _gate_dbfs
     global _freq_low, _freq_high, _band_pending, _band_last_change
+    global _learn_muted, _learn_ui_active
 
     def _append_log(window, msg):
         ts = datetime.now().strftime("%H:%M:%S")
@@ -580,6 +610,40 @@ def main():
         """Laeuft im PLOT-Thread des Spektrogramms, NICHT im GUI-Thread!
         Nur Event weiterreichen — sg.popup ist hier VERBOTEN."""
         window.write_event_value("-SPECTRO-SAVED-", (msg, ok))
+
+    def _on_learn_progress(pct, remaining_s):
+        """Laeuft im PLOT-Thread — nur Event weiterreichen, kein sg.*!"""
+        window.write_event_value("-LEARN-PROGRESS-", (pct, remaining_s))
+
+    def _on_learn_done(freqs, cancelled):
+        """Laeuft im PLOT-Thread — nur Event weiterreichen, kein sg.*!"""
+        window.write_event_value("-LEARN-DONE-", (freqs, cancelled))
+
+    def _ensure_spectrogram():
+        """Spektrogramm-Fenster erzeugen/konfigurieren/oeffnen (GUI-Thread).
+        Gemeinsamer Pfad fuer den Spektrogramm-Button und den Lernmodus."""
+        global spectrogram
+        if spectrogram is None:
+            spectrogram = SpectrogramWindow(on_notch_change=_on_notch_change,
+                                            on_auto_suggest=_on_auto_suggest,
+                                            on_saved=_on_spectro_saved,
+                                            on_learn_progress=_on_learn_progress,
+                                            on_learn_done=_on_learn_done)
+        # Band + Adaptiv-Zustand VOR start() — _run() liest beides beim Aufbau.
+        spectrogram.set_band(_freq_low, _freq_high)
+        spectrogram.set_adaptive(_adaptive_on)
+        spectrogram.start()     # idempotent
+
+    def _reset_learn_ui():
+        """Mute aufheben + Lernmodus-UI zuruecksetzen. Idempotent —
+        wird von -LEARN-DONE- UND vom Failsafe im -METER- gerufen."""
+        global _learn_muted, _learn_ui_active
+        _learn_muted = False
+        _learn_ui_active = False
+        window["-LEARN-"].update(text="Lernmodus starten",
+                                 button_color=(_TEXT, _MUTE))
+        window["-LEARN-PROG-"].update(visible=False, current_count=0)
+        window["-LEARN-STATUS-"].update("")
 
     # BUG-08 fix: DB-Fehler als deutsches Popup, kein Crash
     try:
@@ -772,6 +836,12 @@ def main():
 
         # ── STOP ──────────────────────────────────────────────────────────────
         elif event == "STOP":
+            # Lernmodus (Erweiterung #8): STOP bricht eine laufende
+            # Lernphase ab — ohne Audio-Stream gibt es nichts zu lernen.
+            # cancel_learning() -> Plot-Thread feuert -LEARN-DONE-
+            # (cancelled=True) -> _reset_learn_ui hebt den Mute auf.
+            if _learn_ui_active and spectrogram is not None:
+                spectrogram.cancel_learning()
             # audio_io.stop() blockiert bis zum Fade-out → eigener Thread verhindert GUI-Freeze
             def _do_stop():
                 global _log_timer_active
@@ -1068,15 +1138,7 @@ def main():
 
         # ── SPEKTROGRAMM ──────────────────────────────────────────────────────
         elif event == "Spektrogramm oeffnen":
-            if spectrogram is None:
-                spectrogram = SpectrogramWindow(on_notch_change=_on_notch_change,
-                                                on_auto_suggest=_on_auto_suggest,
-                                                on_saved=_on_spectro_saved)
-            # Frequenz-Gate (Erweiterung #5): aktuelles Band VOR start()
-            # setzen — _run() liest self._band beim Artist-Aufbau.
-            spectrogram.set_band(_freq_low, _freq_high)
-            spectrogram.set_adaptive(_adaptive_on)   # Erw. #7: Zustand VOR start()
-            spectrogram.start()     # idempotent — laeuft es, passiert nichts
+            _ensure_spectrogram()
 
         # ── SPEKTROGRAMM ALS PNG (Erweiterung #6) ─────────────────────────────
         elif event == "-SPECTRO-PNG-":
@@ -1179,8 +1241,90 @@ def main():
                 _append_log(window, "Adaptive Notch AUS — gesetzte Notches "
                                     "bleiben, Vorschlags-Popup wieder aktiv")
 
+        # ── LERNMODUS (Erweiterung #8) ────────────────────────────────────────
+        elif event == "-LEARN-DUR-":
+            window["-LEARN-DUR-LBL-"].update(f"{int(values['-LEARN-DUR-'])} min")
+
+        elif event == "-LEARN-":
+            if _learn_ui_active:
+                # Button ist im "Abbrechen"-Zustand
+                if spectrogram is not None:
+                    spectrogram.cancel_learning()   # -LEARN-DONE- raeumt auf
+                continue
+            if not (audio_io and audio_io.is_running()):
+                sg.popup_error(
+                    "ANC laeuft nicht.\nBitte zuerst START druecken — der "
+                    "Lernmodus braucht den laufenden Audio-Stream (Aufnahme).",
+                    title="Fehler", background_color=_SURF, text_color=_TEXT)
+                continue
+            _ensure_spectrogram()   # Analyse laeuft im Spektrogramm-Fenster
+            dur_min = int(values["-LEARN-DUR-"])
+            if not spectrogram.start_learning(dur_min * 60.0):
+                sg.popup_error(
+                    "Lernmodus konnte nicht gestartet werden\n"
+                    "(laeuft bereits oder Fenster nicht bereit).",
+                    title="Fehler", background_color=_SURF, text_color=_TEXT)
+                continue
+            _learn_muted = True
+            _learn_ui_active = True
+            window["-LEARN-"].update(text="Abbrechen",
+                                     button_color=(_BG, "#cc2222"))
+            window["-LEARN-PROG-"].update(visible=True, current_count=0)
+            window["-LEARN-STATUS-"].update(f"{dur_min}:00 min")
+            window["-STATUS-"].update(
+                "Lernmodus — nur Aufnahme, Gegenschall stumm", text_color=_TEXT)
+            _append_log(window, f"Lernmodus gestartet: {dur_min} min, "
+                                f"ANC-Ausgabe stummgeschaltet")
+
+        elif event == "-LEARN-PROGRESS-":
+            if _learn_ui_active:                 # stale Events ignorieren
+                pct, remaining = values[event]
+                window["-LEARN-PROG-"].update(current_count=int(pct))
+                m, s = divmod(int(max(0.0, remaining)), 60)
+                window["-LEARN-STATUS-"].update(f"{m}:{s:02d} min")
+
+        elif event == "-LEARN-DONE-":
+            freqs, cancelled = values[event]
+            was_active = _learn_ui_active
+            _reset_learn_ui()
+            if cancelled:
+                if was_active:
+                    window["-STATUS-"].update("Lernmodus abgebrochen",
+                                              text_color=_DIM)
+                    _append_log(window, "Lernmodus abgebrochen — "
+                                        "keine Notches geaendert")
+            elif freqs:
+                liste = ", ".join(f"{f:.0f} Hz" for f in freqs)
+                _append_log(window, f"Lernphase fertig: {len(freqs)} "
+                                    f"Stoerfrequenz(en) — {liste}")
+                sg.popup(
+                    f"Lernphase abgeschlossen.\n\n"
+                    f"{len(freqs)} Stoerfrequenz(en) gefunden: {liste}.\n"
+                    f"Notch-Filter gesetzt.",
+                    title="Lernmodus", background_color=_SURF, text_color=_TEXT)
+            else:
+                _append_log(window, "Lernphase fertig: keine persistenten "
+                                    "Stoerfrequenzen gefunden")
+                sg.popup(
+                    "Lernphase abgeschlossen.\n\n"
+                    "Keine persistenten Stoerfrequenzen gefunden.\n"
+                    "Bestehende Notch-Filter bleiben unveraendert.",
+                    title="Lernmodus", background_color=_SURF, text_color=_TEXT)
+
         # ── METER TICK ────────────────────────────────────────────────────────
         elif event == "-METER-":
+            # Lernmodus (Erweiterung #8) Failsafe: wurde das Spektrogramm-
+            # Fenster waehrend der Lernphase geschlossen, stirbt der
+            # Plot-Thread und -LEARN-DONE- kommt NIE an — der Mute waere
+            # sonst fuer immer aktiv (ANC liefe lautlos weiter!).
+            if _learn_ui_active and (spectrogram is None
+                                     or not spectrogram.learning_active()):
+                _reset_learn_ui()
+                window["-STATUS-"].update("Lernmodus abgebrochen "
+                                          "(Fenster geschlossen)",
+                                          text_color="#ff9900")
+                _append_log(window, "Lernmodus abgebrochen — Spektrogramm-"
+                                    "Fenster wurde geschlossen")
             # Divergenz-Check: Engine hat Rueckkopplung erkannt und sich selbst
             # zurueckgesetzt (inkl. ~200 ms Output-Mute). Hier nur Anzeige —
             # non-blocking, kein Popup.

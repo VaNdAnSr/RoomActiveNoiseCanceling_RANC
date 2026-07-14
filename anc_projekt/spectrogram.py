@@ -107,6 +107,13 @@ ADAPT_HOLD_S       = 15.0   # Hysterese: Linie muss >= 15 s nicht mehr
                             # persistent sein, bevor der Notch faellt
 _ADAPT_COLOR       = "#ff9030"   # orange — adaptive Notches vs. manuelle (rot)
 
+# ── Lernmodus (Erweiterung #8) ────────────────────────────────────────
+# Button im Hauptfenster: Gegenschall stumm (Mute passiert in main.py),
+# hier laeuft NUR die Analyse — Kandidaten aus _persistent_candidates()
+# werden ueber die gesamte Lerndauer in Frequenz-Cluster akkumuliert,
+# am Ende ersetzen die Top-NOTCH_MAX (nach Lautstaerke) den Notch-Satz.
+# Zustand + Logik leben im Plot-Thread; GUI-Thread setzt nur Events.
+
 # Farben passend zum bestehenden Visualizer
 _BG_FIG = "#1a1a2e"
 _BG_AX = "#16213e"
@@ -120,7 +127,8 @@ _SILENCE = np.zeros(HOP, dtype=np.float32)
 class SpectrogramWindow:
     """Scrollendes Vor/Nach-Spektrogramm (2 Panels) in eigenem Fenster/Thread."""
 
-    def __init__(self, on_notch_change=None, on_auto_suggest=None, on_saved=None):
+    def __init__(self, on_notch_change=None, on_auto_suggest=None, on_saved=None,
+                 on_learn_progress=None, on_learn_done=None):
         self._q = queue.Queue(maxsize=QUEUE_MAX)
         # Vorallokierte Sammel-Puffer (kein np.concatenate im Callback).
         # Nur der Audio-Thread schreibt hier.
@@ -179,6 +187,24 @@ class SpectrogramWindow:
         self._save_req = threading.Event()   # GUI-MAIN-Thread -> Plot-Thread
         self._autosave_enabled = False       # ueberlebt Fenster-Reopen
         self._last_autosave = 0.0            # time.monotonic()
+
+        # Lernmodus (Erweiterung #8). GUI-MAIN-Thread schreibt nur
+        # _learn_duration (float, GIL-atomar) + die beiden Events;
+        # ALLER Arbeits-Zustand gehoert dem Plot-Thread.
+        # on_learn_progress(pct, remaining_s) / on_learn_done(freqs, cancelled)
+        # laufen im PLOT-Thread — nur window.write_event_value() erlaubt!
+        self.on_learn_progress = on_learn_progress
+        self.on_learn_done = on_learn_done
+        self._learn_start_evt = threading.Event()
+        self._learn_cancel_evt = threading.Event()
+        self._learn_duration = 300.0
+        self._learn_running = False     # Plot-Thread schreibt, GUI liest
+        # Nur Plot-Thread:
+        self._learn_t0 = 0.0
+        self._learn_deadline = 0.0
+        self._learn_checks = 0
+        self._learn_clusters = []       # [{"f_sum","db_sum","n"}]
+        self._learn_last_prog = 0.0
 
     # ── Producer-Seite: laeuft im sounddevice-Thread ──────────────────
     @staticmethod
@@ -302,6 +328,32 @@ class SpectrogramWindow:
         self._save_req.set()
         return True
 
+    def start_learning(self, duration_s):
+        """Lernmodus starten (GUI-MAIN-Thread). Threadsicher: float-Write
+        (GIL-atomar) + Event; der Plot-Thread initialisiert seinen Zustand
+        selbst beim naechsten _tick. -> False wenn Fenster zu oder schon
+        eine Lernphase laeuft."""
+        if not self._running or self._learn_running:
+            return False
+        self._learn_duration = float(duration_s)
+        self._learn_cancel_evt.clear()
+        self._learn_start_evt.set()
+        return True
+
+    def cancel_learning(self):
+        """Lernphase abbrechen (GUI-MAIN-Thread). Idempotent — der
+        Plot-Thread beendet mit cancelled=True, setzt KEINE Notches."""
+        self._learn_start_evt.clear()   # Start noch nicht verarbeitet? Weg damit.
+        self._learn_cancel_evt.set()
+
+    def learning_active(self):
+        """True solange eine Lernphase laeuft ODER ein Start-Request noch
+        nicht vom Plot-Thread verarbeitet wurde (schliesst die Luecke
+        zwischen start_learning() und dem naechsten _tick, sonst wuerde
+        der Failsafe in main.py die Phase sofort wieder abraeumen)."""
+        return self._running and (self._learn_running
+                                  or self._learn_start_evt.is_set())
+
     def _add_notch_direct(self, f):
         """NUR aufrufen, wenn der Plot-Thread NICHT laeuft (Fenster zu).
         Keine Artists anfassen — die existieren ohne Fenster nicht."""
@@ -315,6 +367,11 @@ class SpectrogramWindow:
     # ── Consumer-Seite: eigener Daemon-Thread ─────────────────────────
     def _run(self):
         self._save_req.clear()   # stale Request aus geschlossener Session verwerfen
+        # Lernmodus (Erweiterung #8): stale Zustand aus geschlossener
+        # Session verwerfen — eine Lernphase ueberlebt das Fenster nicht.
+        self._learn_start_evt.clear()
+        self._learn_cancel_evt.clear()
+        self._learn_running = False
         # Frequenzachse / Maske
         freqs = np.fft.rfftfreq(FFT_N, d=1.0 / config.SAMPLE_RATE)
         mask = (freqs >= FREQ_MIN) & (freqs <= FREQ_MAX)
@@ -844,6 +901,66 @@ class SpectrogramWindow:
         self._canvas.draw_idle()
         self._notify_notch_change()
 
+    # ── Lernmodus (Erweiterung #8) — alles im Plot-Thread ────────────────
+    def _learn_accumulate(self, cands):
+        """Kandidaten EINES Persistenz-Checks (~1x/s) in Frequenz-Cluster
+        einsortieren. Cluster = Frequenzen innerhalb NOTCH_TOL_HZ um den
+        laufenden Cluster-Mittelwert — faengt Drift und Bin-Wackeln ab."""
+        self._learn_checks += 1
+        avg_db = self._Z_in.mean(axis=1)
+        for idx, f_ref, _frac in cands:
+            db = float(avg_db[idx])
+            for cl in self._learn_clusters:
+                if abs(cl["f_sum"] / cl["n"] - f_ref) <= NOTCH_TOL_HZ:
+                    cl["f_sum"] += f_ref
+                    cl["db_sum"] += db
+                    cl["n"] += 1
+                    break
+            else:
+                self._learn_clusters.append(
+                    {"f_sum": f_ref, "db_sum": db, "n": 1})
+
+    def _finish_learning(self, cancelled):
+        """Lernphase beenden (Timeout oder Abbruch). Bei Erfolg ersetzen
+        die Top-NOTCH_MAX Cluster (lauteste zuerst) den KOMPLETTEN
+        Notch-Satz; bei 0 Funden bleibt der bestehende Satz unangetastet.
+        Feuert IMMER on_learn_done — main.py haengt Mute-Reset daran."""
+        self._learn_running = False
+        freqs = []
+        if not cancelled and self._learn_checks > 0:
+            min_n = max(1, int(np.ceil(self._learn_checks
+                                       * config.LEARN_MIN_HIT_FRAC)))
+            ranked = sorted(
+                (cl for cl in self._learn_clusters if cl["n"] >= min_n),
+                key=lambda cl: cl["db_sum"] / cl["n"], reverse=True)
+            for cl in ranked:                     # lauteste zuerst + Dedupe
+                f = round(float(np.clip(cl["f_sum"] / cl["n"],
+                                        FREQ_MIN + 2.0, FREQ_MAX - 2.0)), 1)
+                if any(abs(f - g) <= NOTCH_TOL_HZ for g in freqs):
+                    continue
+                freqs.append(f)
+                if len(freqs) >= NOTCH_MAX:
+                    break
+            if freqs:
+                # Satz ERSETZEN: definierter Endzustand — Popup-Text
+                # ("Notch-Filter gesetzt") stimmt mit der Realitaet ueberein.
+                for old in list(self._notch_freqs):
+                    self._erase_notch(old)
+                self._notch_freqs.clear()
+                self._adaptive_tracks.clear()     # alte adaptive Tracks mit raus
+                for f in freqs:
+                    self._notch_freqs.append(f)
+                    self._draw_notch(f)           # rot = fester Notch, NICHT adaptiv
+                self._update_peaks()
+                self._canvas.draw_idle()
+                self._notify_notch_change()
+        self._learn_clusters = []
+        if self.on_learn_done is not None:
+            try:
+                self.on_learn_done(list(freqs), bool(cancelled))
+            except Exception:
+                pass   # Callback-Fehler duerfen den Plot-Thread nie killen
+
     def _column(self, ring):
         """Eine Spektrogramm-Spalte aus dem uebergebenen Ring berechnen."""
         spec = np.abs(np.fft.rfft(ring * self._win))[self._mask]
@@ -903,6 +1020,33 @@ class SpectrogramWindow:
             self._last_autosave = time.monotonic()
             self._save_png(auto=True)
 
+        # Lernmodus (Erweiterung #8): Start / Abbruch / Timeout / Progress.
+        # VOR dem Queue-Drain — muss auch ohne Datenfluss reagieren.
+        if self._learn_start_evt.is_set():
+            self._learn_start_evt.clear()
+            self._learn_running = True
+            self._learn_t0 = time.monotonic()
+            self._learn_deadline = self._learn_t0 + self._learn_duration
+            self._learn_checks = 0
+            self._learn_clusters = []
+            self._learn_last_prog = 0.0
+        if self._learn_running:
+            _now = time.monotonic()
+            if self._learn_cancel_evt.is_set():
+                self._learn_cancel_evt.clear()
+                self._finish_learning(cancelled=True)
+            elif _now >= self._learn_deadline:
+                self._finish_learning(cancelled=False)
+            elif _now - self._learn_last_prog >= config.LEARN_PROGRESS_S:
+                self._learn_last_prog = _now
+                if self.on_learn_progress is not None:
+                    pct = min(100.0, (_now - self._learn_t0)
+                              / max(self._learn_duration, 0.001) * 100.0)
+                    try:
+                        self.on_learn_progress(pct, self._learn_deadline - _now)
+                    except Exception:
+                        pass
+
         # Auto-Notch (Erweiterung #4): vom GUI-Thread bestaetigte Vorschlaege
         while True:
             try:
@@ -936,8 +1080,14 @@ class SpectrogramWindow:
                 self._peak_tick = 0
                 self._update_peaks()
                 cands = self._persistent_candidates()
-                self._check_adaptive(cands)      # Erw. #7 (no-op wenn aus)
-                self._check_persistent(cands)    # Erw. #4 (stumm wenn #7 an)
+                if self._learn_running:
+                    # Erw. #8: waehrend der Lernphase NUR sammeln —
+                    # #4-Popups und #7-Automatik pausieren, sonst wuerde
+                    # schon mitten in der Phase genotcht/gefragt.
+                    self._learn_accumulate(cands)
+                else:
+                    self._check_adaptive(cands)      # Erw. #7 (no-op wenn aus)
+                    self._check_persistent(cands)    # Erw. #4 (stumm wenn #7 an)
             self._quad_in.set_array(self._Z_in.ravel())
             self._quad_out.set_array(self._Z_out.ravel())
             self._canvas.draw_idle()

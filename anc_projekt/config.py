@@ -96,3 +96,14 @@ CLASSIFIER_QUIET_LOW_BASS_FRAC  = 0.60  # 20-80 Hz Anteil innerhalb 20-200 Hz
 RECORDINGS_DIR       = os.path.join(os.path.dirname(_DIR), "recordings")
 SPECTRO_SAVE_DPI     = 150     # 12.5 x 4.6 Zoll Figure -> 1875 x 690 px
 AUTO_SAVE_INTERVAL_S = 300.0   # Daueraufnahme: alle 5 Minuten
+
+# ── Lernmodus (Erweiterung #8) ────────────────────────────────────────
+# ANC-Ausgabe wird stummgeschaltet (nur Aufnahme), persistente Frequenzen
+# werden ueber die gesamte Dauer akkumuliert und am Ende als Notches gesetzt.
+LEARN_DEFAULT_MIN  = 5      # Standard-Dauer (Minuten)
+LEARN_MIN_MIN      = 1      # Slider-Untergrenze
+LEARN_MAX_MIN      = 10     # Slider-Obergrenze
+# Ein Frequenz-Cluster muss in mind. diesem Anteil der ~1-s-Checks
+# aufgetaucht sein, um als Stoerfrequenz zu gelten (gegen Eintagsfliegen).
+LEARN_MIN_HIT_FRAC = 0.25
+LEARN_PROGRESS_S   = 0.5    # Progress-Event-Intervall an die GUI
