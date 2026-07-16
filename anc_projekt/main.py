@@ -799,7 +799,7 @@ def main():
     global step_predictor, _pred_enabled
     global _ab_running, _ab_phase, _ab_cycle, _ab_blocks
     global _ab_sum_on, _ab_sum_off, _ab_n_on, _ab_n_off, _ab_done_cb
-    global _watchdog_enabled, _watchdog_restarts
+    global _watchdog_enabled, _watchdog_restarts, _last_callback_ts
 
     def _append_log(window, msg):
         ts = datetime.now().strftime("%H:%M:%S")
@@ -1860,6 +1860,11 @@ def main():
                 window["-WATCHDOG-STATUS-"].update("wartet...", text_color=_DIM)
 
         elif event == "-WATCHDOG-RESTART-":
+            # Doppel-Feuern verhindern: erster Handler setzt _watchdog_enabled=False,
+            # ein zweites -WATCHDOG-RESTART- (paralleler Thread) landet danach hier
+            # und wird ignoriert — verhindert doppelten Stop+Start-Zyklus.
+            if not _watchdog_enabled:
+                continue
             # Watchdog hat Stall erkannt → Stream stoppen und neu starten
             _watchdog_restarts += 1
             window["-WATCHDOG-COUNT-"].update(f"Neustarts: {_watchdog_restarts}")
@@ -1870,6 +1875,7 @@ def main():
             event_log.log("WATCHDOG_RESTART", extra=f"restart={_watchdog_restarts}")
             _watchdog_enabled = False   # kein zweiter Restart während laufendem Neustart
             _ab_running = False
+            window["-AB-STATUS-"].update("")   # veralteten A/B-Status löschen
             if _learn_ui_active and spectrogram is not None:
                 spectrogram.cancel_learning()
 

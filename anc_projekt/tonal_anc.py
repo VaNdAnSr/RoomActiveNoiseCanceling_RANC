@@ -81,9 +81,14 @@ class TonalSynthesizer:
         if not self._enabled or not self._freqs:
             return np.zeros(n_samples, dtype=np.float32)
 
-        # Lokale Referenzen einmal greifen (lock-frei)
+        # Lokale Referenzen einmal greifen (lock-frei).
+        # ACHTUNG: phases = self._phases ist nur ein Alias auf dasselbe Dict-Objekt.
+        # Wenn set_freqs() im GUI-Thread self._phases durch ein neues Dict ersetzt,
+        # wuerde phases[f] = ... in das veraltete Dict schreiben — Phasensprung!
+        # Fix: Phase direkt in self._phases[f] schreiben; der Guard-Check vorher
+        # (self._freqs leer → return) stellt sicher, dass self._phases konsistent ist.
         freqs  = self._freqs
-        phases = self._phases
+        phases = self._phases   # Referenz; Schreibzugriff direkt auf self._phases
         amp    = self._amplitude
         sr     = self._sr
 
@@ -94,8 +99,11 @@ class TonalSynthesizer:
             phase = phases.get(f, 0.0)
             # Gegenphasen-Sinus: pi-Versatz gegenueber dem Stoergeraeusch
             out += amp * np.sin(2.0 * np.pi * f * t + phase + np.pi)
-            # Phase kontinuierlich weiterrechnen (kein Sprung am Block-Ende)
-            phases[f] = (phase + 2.0 * np.pi * f * n_samples / sr) % (2.0 * np.pi)
+            # Phase kontinuierlich weiterrechnen — direkt in self._phases schreiben,
+            # damit set_freqs()-Replacement das Update nicht verliert.
+            new_phase = (phase + 2.0 * np.pi * f * n_samples / sr) % (2.0 * np.pi)
+            self._phases[f] = new_phase
+            phases[f] = new_phase   # lokalen Alias synchron halten (Konsistenz)
 
         # Clipping vermeiden — weiches Normalisieren statt hartem Clip
         peak = np.max(np.abs(out))
