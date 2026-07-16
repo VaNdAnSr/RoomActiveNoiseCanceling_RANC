@@ -50,7 +50,7 @@ import config
 
 # ── Parameter ─────────────────────────────────────────────────────────
 FREQ_MIN = 20.0          # Hz, untere Anzeigegrenze
-FREQ_MAX = 500.0         # Hz, obere Anzeigegrenze (Trittschall + Brummen)
+FREQ_MAX = 4000.0        # Hz, obere Anzeigegrenze (Sprach-Harmoniken bis ~4kHz)
 TIME_SPAN_S = 30.0       # Sekunden Historie
 
 BLOCKS_PER_COLUMN = 10   # Buendelung: 10 Audio-Bloecke -> 1 Spalte
