@@ -87,6 +87,21 @@ _notch_bank = NotchBank()
 _learn_muted: bool = False
 _learn_ui_active: bool = False
 
+# A/B-Wirksamkeitsmessung (Erweiterung #10): Zustand auf Modulebene,
+# damit audio_callback (sounddevice-Thread) lock-frei darauf zugreift.
+# 3 Zyklen à (2s ANC-AN + 2s ANC-AUS) = 12s Gesamtdauer.
+_AB_CYCLES       = 3
+_AB_PHASE_BLOCKS = int(2.0 * config.SAMPLE_RATE / config.BLOCK_SIZE)
+_ab_running:     bool  = False
+_ab_phase:       int   = 0    # 0 = ANC-AN, 1 = ANC-AUS
+_ab_cycle:       int   = 0    # abgeschlossene AN+AUS-Paare
+_ab_blocks:      int   = 0    # verbleibende Bloecke in aktueller Phase
+_ab_sum_on:      float = 0.0  # Summe x^2-Mittel waehrend ANC-AN
+_ab_sum_off:     float = 0.0  # Summe x^2-Mittel waehrend ANC-AUS
+_ab_n_on:        int   = 0
+_ab_n_off:       int   = 0
+_ab_done_cb                   = None   # Closure → window.write_event_value
+
 # ── Design tokens ─────────────────────────────────────────────────────────────
 _BG    = "#0d0d12"
 _SURF  = "#13131c"
@@ -183,6 +198,8 @@ def audio_callback(x_block):
     global anc_filter, visualizer, spectrogram, pattern_learner, _trittschall_count, _prev_rms
     global _current_input_rms, _mic_gain
     global _tpl_blocks, _tpl_capture_left
+    global _ab_running, _ab_phase, _ab_cycle, _ab_blocks
+    global _ab_sum_on, _ab_sum_off, _ab_n_on, _ab_n_off, _ab_done_cb
     if anc_filter is None:
         return np.zeros(len(x_block), dtype=np.float32)
     if _mic_gain != 1.0:
@@ -255,6 +272,33 @@ def audio_callback(x_block):
     if spectrogram is not None:
         spectrogram.feed(x_block)
         spectrogram.feed_output(y)
+
+    # A/B-Wirksamkeitsmessung (Erweiterung #10): Zähler-Statemachine im
+    # Callback — kein Thread, kein Lock. x_block-RMS wird in beiden Phasen
+    # gesammelt (Mikrofonpegel mit/ohne Gegenschall).
+    if _ab_running:
+        x2 = float(np.mean(x_block ** 2))
+        if _ab_phase == 0:       # ANC-AN: Anti-Signal läuft normal
+            _ab_sum_on += x2
+            _ab_n_on   += 1
+        else:                    # ANC-AUS: Gegenschall stummschalten
+            y = np.zeros(len(x_block), dtype=np.float32)
+            _ab_sum_off += x2
+            _ab_n_off   += 1
+        _ab_blocks -= 1
+        if _ab_blocks <= 0:
+            _ab_phase = 1 - _ab_phase   # 0→1 oder 1→0
+            if _ab_phase == 0:          # AUS→AN = Zyklus abgeschlossen
+                _ab_cycle += 1
+            if _ab_cycle >= _AB_CYCLES:
+                _ab_running = False
+                rms_on  = np.sqrt(_ab_sum_on  / max(_ab_n_on,  1))
+                rms_off = np.sqrt(_ab_sum_off / max(_ab_n_off, 1))
+                db_val  = 20.0 * np.log10(max(rms_off, 1e-10) / max(rms_on, 1e-10))
+                if _ab_done_cb is not None:
+                    _ab_done_cb(db_val)
+            else:
+                _ab_blocks = _AB_PHASE_BLOCKS
 
     return y.astype(np.float32)
 
@@ -398,6 +442,11 @@ def make_layout(input_list, output_list,
          sg.Button("Wiedergeben", key="-PLAY-", size=(13, 1), disabled=True,
                    button_color=(_DIM, _MUTE), font=FH, border_width=0,
                    pad=((0, 0), (2, 0)))],
+        [sg.Button("Wirksamkeit messen", key="-AB-TEST-", size=(18, 1),
+                   button_color=(_TEXT, _MUTE), font=FH, border_width=0,
+                   pad=((4, 4), (2, 4)), disabled=True),
+         sg.Text("", key="-AB-STATUS-", size=(28, 1), font=FH,
+                 text_color=_GRN, background_color=_BG)],
 
         _sec("LERNMODUS"),
         [sg.Text("Dauer", size=(8, 1), font=F, text_color=_DIM, background_color=_BG),
@@ -624,6 +673,8 @@ def main():
     global _freq_low, _freq_high, _band_pending, _band_last_change
     global _learn_muted, _learn_ui_active
     global step_predictor, _pred_enabled
+    global _ab_running, _ab_phase, _ab_cycle, _ab_blocks
+    global _ab_sum_on, _ab_sum_off, _ab_n_on, _ab_n_off, _ab_done_cb
 
     def _append_log(window, msg):
         ts = datetime.now().strftime("%H:%M:%S")
@@ -677,6 +728,13 @@ def main():
                     default_adaptive=_saved_adaptive, default_pred=_pred_saved),
         finalize=True, resizable=False, background_color=_BG,
     )
+
+    # A/B-Wirksamkeitsmessung (Erweiterung #10): Callback-Closure registrieren.
+    # audio_callback (sounddevice-Thread) ruft _ab_done_cb(db_val) auf —
+    # identisches Muster wie on_pattern_matched etc.
+    def _on_ab_done(db_val):
+        window.write_event_value("-AB-RESULT-", db_val)
+    _ab_done_cb = _on_ab_done
 
     # Adaptive Notch (Erweiterung #7): Toggle-Zustand im GUI-Thread spiegeln.
     # spectrogram kann beim Toggle noch None sein (Fenster nie geoeffnet) —
@@ -958,6 +1016,7 @@ def main():
                         f"Aktiv ({audio_io.host_mode})" if audio_io.host_mode else "Aktiv",
                         text_color=_TEXT)
                 window["-PATTERN-"].update("— (suche...)")
+                window["-AB-TEST-"].update(disabled=False)
 
                 # BUG-05 fix: nur eine Timer-Kette starten, auch bei mehrfachem START
                 if not _log_timer_active:
@@ -1001,6 +1060,9 @@ def main():
             window["-STATUS-"].update("Wird gestoppt...", text_color=_DIM)
 
         elif event == "-STOP_DONE-":
+            _ab_running = False
+            window["-AB-TEST-"].update(disabled=True)
+            window["-AB-STATUS-"].update("")
             window["-DOT-"].update(text_color="#cc2222")
             window["-STATUS-"].update("Gestoppt", text_color=_DIM)
             window["-PATTERN-"].update("—")
@@ -1501,6 +1563,42 @@ def main():
                     "Keine persistenten Stoerfrequenzen gefunden.\n"
                     "Bestehende Notch-Filter bleiben unveraendert.",
                     title="Lernmodus", background_color=_SURF, text_color=_TEXT)
+
+        # ── A/B-WIRKSAMKEITSMESSUNG (Erweiterung #10) ─────────────────────────
+        elif event == "-AB-TEST-":
+            if not (audio_io and audio_io.is_running()) or _ab_running:
+                continue
+            _ab_phase   = 0
+            _ab_cycle   = 0
+            _ab_blocks  = _AB_PHASE_BLOCKS
+            _ab_sum_on  = 0.0
+            _ab_sum_off = 0.0
+            _ab_n_on    = 0
+            _ab_n_off   = 0
+            _ab_running = True
+            window["-AB-TEST-"].update(disabled=True)
+            window["-AB-STATUS-"].update("A/B-Test läuft (12s)...")
+            window["-STATUS-"].update("A/B-Wirksamkeitstest läuft...", text_color=_DIM)
+            _append_log(window, "A/B-Wirksamkeitstest gestartet (3 × 2s AN / 3 × 2s AUS)")
+
+        elif event == "-AB-RESULT-":
+            db_val = float(values[event])
+            window["-AB-TEST-"].update(disabled=False)
+            if db_val >= 0:
+                msg = f"Dämpfung: {db_val:.1f} dB"
+                col = _GRN
+            else:
+                msg = f"Dämpfung: {db_val:.1f} dB  (ANC verschlechtert)"
+                col = "#ff9900"
+            window["-AB-STATUS-"].update(msg, text_color=col)
+            window["-STATUS-"].update(msg, text_color=col)
+            _append_log(window, f"A/B-Wirksamkeitstest: {msg}")
+            sg.popup(
+                f"A/B-Wirksamkeitsmessung\n\n{msg}\n\n"
+                "Mikrofon-Eingang mit/ohne ANC verglichen.",
+                title="Wirksamkeitsmessung",
+                background_color=_SURF, text_color=_TEXT,
+            )
 
         # ── METER TICK ────────────────────────────────────────────────────────
         elif event == "-METER-":
