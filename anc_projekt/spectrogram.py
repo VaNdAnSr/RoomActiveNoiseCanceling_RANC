@@ -128,7 +128,9 @@ class SpectrogramWindow:
     """Scrollendes Vor/Nach-Spektrogramm (2 Panels) in eigenem Fenster/Thread."""
 
     def __init__(self, on_notch_change=None, on_auto_suggest=None, on_saved=None,
-                 on_learn_progress=None, on_learn_done=None):
+                 on_learn_progress=None, on_learn_done=None,
+                 initial_notches=None):
+        self._initial_notches = list(initial_notches or [])  # #11: Persistenz
         self._q = queue.Queue(maxsize=QUEUE_MAX)
         # Vorallokierte Sammel-Puffer (kein np.concatenate im Callback).
         # Nur der Audio-Thread schreibt hier.
@@ -526,6 +528,12 @@ class SpectrogramWindow:
             fig.set_layout_engine("none")          # matplotlib >= 3.6
         except AttributeError:
             fig.set_constrained_layout(False)      # aeltere Versionen
+
+        # Erweiterung #11: gespeicherte Notches beim Fenster-Oeffnen wiederherstellen.
+        # _add_notch_direct laeuft sicher hier im Plot-Thread (vor mainloop).
+        for f in self._initial_notches:
+            self._add_notch_direct(f)
+        self._initial_notches = []      # nur einmal beim ersten Oeffnen laden
 
         self._root.after(UPDATE_MS, self._tick)
         self._root.mainloop()           # blockiert bis _on_close/stop

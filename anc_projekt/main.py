@@ -660,6 +660,7 @@ def main():
     _saved_adaptive = bool(_settings.get("adaptive_notch", False))
     _pred_saved    = bool(_settings.get("predictive", False))
     _pred_enabled  = _pred_saved
+    _saved_notches = [float(f) for f in _settings.get("notch_freqs", [])]  # #11
     _mic_gain      = float(_saved_gain)
     # Frequenz-Gate (Erweiterung #5): letztes Band aus settings.json
     _freq_low  = float(_settings.get("freq_low",  config.FREQ_LOW))
@@ -687,7 +688,9 @@ def main():
         NotchBank.set_freqs ist lock-frei (Slot-Swap); das GUI-Label darf
         aus fremden Threads NUR via write_event_value aktualisiert werden.
         source (Erw. #13): click | auto | adaptive | learn."""
+        nonlocal _last_notch_freqs
         _notch_bank.set_freqs(freqs)
+        _last_notch_freqs = list(freqs)          # #11: fuer Persistenz beim Schliessen
         window.write_event_value("-NOTCH-CHANGED-", (list(freqs), source))
 
     def _on_auto_suggest(freq, seconds):
@@ -718,7 +721,8 @@ def main():
                                             on_auto_suggest=_on_auto_suggest,
                                             on_saved=_on_spectro_saved,
                                             on_learn_progress=_on_learn_progress,
-                                            on_learn_done=_on_learn_done)
+                                            on_learn_done=_on_learn_done,
+                                            initial_notches=_saved_notches)  # #11
         # Band + Adaptiv-Zustand VOR start() — _run() liest beides beim Aufbau.
         spectrogram.set_band(_freq_low, _freq_high)
         spectrogram.set_adaptive(_adaptive_on)
@@ -814,6 +818,7 @@ def main():
                     "adaptive_notch":      bool(values.get("-ADAPT-NOTCH-",
                                                            _adaptive_on)),
                     "predictive":          bool(values.get("-PRED-ON-", _pred_enabled)),
+                    "notch_freqs":         list(_last_notch_freqs),              # #11
                 })
             break
 
