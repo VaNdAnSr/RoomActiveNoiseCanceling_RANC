@@ -988,118 +988,129 @@ class SpectrogramWindow:
                 pass
             return
 
-        if self._reset_evt.is_set():
-            self._reset_evt.clear()
-            self._Z_in[:] = DB_MIN
-            self._Z_out[:] = DB_MIN
-            self._ring_in[:] = 0.0
-            self._ring_out[:] = 0.0
-            self._peak_tick = 0
-            self._data_cols = 0     # Persistenz-Historie ist mit Z geleert
-            for ln, tx in zip(self._peak_lines, self._peak_texts):
-                ln.set_visible(False)
-                tx.set_visible(False)
-            while True:                 # Queue leeren
+        try:
+            if self._reset_evt.is_set():
+                self._reset_evt.clear()
+                self._Z_in[:] = DB_MIN
+                self._Z_out[:] = DB_MIN
+                self._ring_in[:] = 0.0
+                self._ring_out[:] = 0.0
+                self._peak_tick = 0
+                self._data_cols = 0     # Persistenz-Historie ist mit Z geleert
+                for ln, tx in zip(self._peak_lines, self._peak_texts):
+                    ln.set_visible(False)
+                    tx.set_visible(False)
+                while True:                 # Queue leeren
+                    try:
+                        self._q.get_nowait()
+                    except queue.Empty:
+                        break
+                self._quad_in.set_array(self._Z_in.ravel())
+                self._quad_out.set_array(self._Z_out.ravel())
+                self._canvas.draw_idle()
+
+            # Frequenz-Gate (Erweiterung #5): Band-Linien nachziehen
+            if self._band_dirty.is_set():
+                self._band_dirty.clear()
+                lo, hi = self._band
+                for i, ln in enumerate(self._band_lines):
+                    y = lo if i % 2 == 0 else hi
+                    ln.set_ydata([y, y])
+                self._band_label.set_position(
+                    (-TIME_SPAN_S + 0.3, min(hi + 8.0, FREQ_MAX - 10.0)))
+                self._band_label.set_text("ANC-Band %.0f-%.0f Hz" % (lo, hi))
+                self._canvas.draw_idle()
+
+            # Session-Recording (Erweiterung #6): Requests vom Hauptfenster
+            # + Daueraufnahme. Beides hier — im Plot-Thread, nirgendwo sonst.
+            if self._save_req.is_set():
+                self._save_req.clear()
+                self._save_png()
+            if self._autosave_enabled and \
+                    time.monotonic() - self._last_autosave >= config.AUTO_SAVE_INTERVAL_S:
+                self._last_autosave = time.monotonic()
+                self._save_png(auto=True)
+
+            # Lernmodus (Erweiterung #8): Start / Abbruch / Timeout / Progress.
+            # VOR dem Queue-Drain — muss auch ohne Datenfluss reagieren.
+            if self._learn_start_evt.is_set():
+                self._learn_start_evt.clear()
+                self._learn_running = True
+                self._learn_t0 = time.monotonic()
+                self._learn_deadline = self._learn_t0 + self._learn_duration
+                self._learn_checks = 0
+                self._learn_clusters = []
+                self._learn_last_prog = 0.0
+            if self._learn_running:
+                _now = time.monotonic()
+                if self._learn_cancel_evt.is_set():
+                    self._learn_cancel_evt.clear()
+                    self._finish_learning(cancelled=True)
+                elif _now >= self._learn_deadline:
+                    self._finish_learning(cancelled=False)
+                elif _now - self._learn_last_prog >= config.LEARN_PROGRESS_S:
+                    self._learn_last_prog = _now
+                    if self.on_learn_progress is not None:
+                        pct = min(100.0, (_now - self._learn_t0)
+                                  / max(self._learn_duration, 0.001) * 100.0)
+                        try:
+                            self.on_learn_progress(pct, self._learn_deadline - _now)
+                        except Exception:
+                            pass
+
+            # Auto-Notch (Erweiterung #4): vom GUI-Thread bestaetigte Vorschlaege
+            while True:
                 try:
-                    self._q.get_nowait()
+                    fnew = self._notch_add_q.get_nowait()
                 except queue.Empty:
                     break
-            self._quad_in.set_array(self._Z_in.ravel())
-            self._quad_out.set_array(self._Z_out.ravel())
-            self._canvas.draw_idle()
+                self._apply_notch_add(fnew)
 
-        # Frequenz-Gate (Erweiterung #5): Band-Linien nachziehen
-        if self._band_dirty.is_set():
-            self._band_dirty.clear()
-            lo, hi = self._band
-            for i, ln in enumerate(self._band_lines):
-                y = lo if i % 2 == 0 else hi
-                ln.set_ydata([y, y])
-            self._band_label.set_position(
-                (-TIME_SPAN_S + 0.3, min(hi + 8.0, FREQ_MAX - 10.0)))
-            self._band_label.set_text("ANC-Band %.0f-%.0f Hz" % (lo, hi))
-            self._canvas.draw_idle()
+            updated = False
+            while True:
+                try:
+                    chunk_in, chunk_out = self._q.get_nowait()   # Paar, je HOP Samples
+                except queue.Empty:
+                    break
+                # Beide Ring-Buffer in-place scrollen (ueberlappende FFT-Fenster)
+                self._ring_in[:-HOP] = self._ring_in[HOP:]
+                self._ring_in[-HOP:] = chunk_in
+                self._ring_out[:-HOP] = self._ring_out[HOP:]
+                self._ring_out[-HOP:] = chunk_out
+                # Beide Spektrogramm-Matrizen in-place nach links scrollen
+                self._Z_in[:, :-1] = self._Z_in[:, 1:]
+                self._Z_in[:, -1] = self._column(self._ring_in)
+                self._Z_out[:, :-1] = self._Z_out[:, 1:]
+                self._Z_out[:, -1] = self._column(self._ring_out)
+                updated = True
+                self._data_cols = min(N_COLS, self._data_cols + 1)
 
-        # Session-Recording (Erweiterung #6): Requests vom Hauptfenster
-        # + Daueraufnahme. Beides hier — im Plot-Thread, nirgendwo sonst.
-        if self._save_req.is_set():
-            self._save_req.clear()
-            self._save_png()
-        if self._autosave_enabled and \
-                time.monotonic() - self._last_autosave >= config.AUTO_SAVE_INTERVAL_S:
-            self._last_autosave = time.monotonic()
-            self._save_png(auto=True)
+            if updated:
+                self._peak_tick += 1
+                if self._peak_tick >= PEAK_UPDATE_TICKS:
+                    self._peak_tick = 0
+                    self._update_peaks()
+                    cands = self._persistent_candidates()
+                    if self._learn_running:
+                        # Erw. #8: waehrend der Lernphase NUR sammeln —
+                        # #4-Popups und #7-Automatik pausieren, sonst wuerde
+                        # schon mitten in der Phase genotcht/gefragt.
+                        self._learn_accumulate(cands)
+                    else:
+                        self._check_adaptive(cands)      # Erw. #7 (no-op wenn aus)
+                        self._check_persistent(cands)    # Erw. #4 (stumm wenn #7 an)
+                self._quad_in.set_array(self._Z_in.ravel())
+                self._quad_out.set_array(self._Z_out.ravel())
+                self._canvas.draw_idle()
 
-        # Lernmodus (Erweiterung #8): Start / Abbruch / Timeout / Progress.
-        # VOR dem Queue-Drain — muss auch ohne Datenfluss reagieren.
-        if self._learn_start_evt.is_set():
-            self._learn_start_evt.clear()
-            self._learn_running = True
-            self._learn_t0 = time.monotonic()
-            self._learn_deadline = self._learn_t0 + self._learn_duration
-            self._learn_checks = 0
-            self._learn_clusters = []
-            self._learn_last_prog = 0.0
-        if self._learn_running:
-            _now = time.monotonic()
-            if self._learn_cancel_evt.is_set():
-                self._learn_cancel_evt.clear()
-                self._finish_learning(cancelled=True)
-            elif _now >= self._learn_deadline:
-                self._finish_learning(cancelled=False)
-            elif _now - self._learn_last_prog >= config.LEARN_PROGRESS_S:
-                self._learn_last_prog = _now
-                if self.on_learn_progress is not None:
-                    pct = min(100.0, (_now - self._learn_t0)
-                              / max(self._learn_duration, 0.001) * 100.0)
-                    try:
-                        self.on_learn_progress(pct, self._learn_deadline - _now)
-                    except Exception:
-                        pass
+        except Exception:
+            pass   # kein Crash-Popup im Daemon-Thread
 
-        # Auto-Notch (Erweiterung #4): vom GUI-Thread bestaetigte Vorschlaege
-        while True:
-            try:
-                fnew = self._notch_add_q.get_nowait()
-            except queue.Empty:
-                break
-            self._apply_notch_add(fnew)
-
-        updated = False
-        while True:
-            try:
-                chunk_in, chunk_out = self._q.get_nowait()   # Paar, je HOP Samples
-            except queue.Empty:
-                break
-            # Beide Ring-Buffer in-place scrollen (ueberlappende FFT-Fenster)
-            self._ring_in[:-HOP] = self._ring_in[HOP:]
-            self._ring_in[-HOP:] = chunk_in
-            self._ring_out[:-HOP] = self._ring_out[HOP:]
-            self._ring_out[-HOP:] = chunk_out
-            # Beide Spektrogramm-Matrizen in-place nach links scrollen
-            self._Z_in[:, :-1] = self._Z_in[:, 1:]
-            self._Z_in[:, -1] = self._column(self._ring_in)
-            self._Z_out[:, :-1] = self._Z_out[:, 1:]
-            self._Z_out[:, -1] = self._column(self._ring_out)
-            updated = True
-            self._data_cols = min(N_COLS, self._data_cols + 1)
-
-        if updated:
-            self._peak_tick += 1
-            if self._peak_tick >= PEAK_UPDATE_TICKS:
-                self._peak_tick = 0
-                self._update_peaks()
-                cands = self._persistent_candidates()
-                if self._learn_running:
-                    # Erw. #8: waehrend der Lernphase NUR sammeln —
-                    # #4-Popups und #7-Automatik pausieren, sonst wuerde
-                    # schon mitten in der Phase genotcht/gefragt.
-                    self._learn_accumulate(cands)
-                else:
-                    self._check_adaptive(cands)      # Erw. #7 (no-op wenn aus)
-                    self._check_persistent(cands)    # Erw. #4 (stumm wenn #7 an)
-            self._quad_in.set_array(self._Z_in.ravel())
-            self._quad_out.set_array(self._Z_out.ravel())
-            self._canvas.draw_idle()
-
-        self._root.after(UPDATE_MS, self._tick)
+        finally:
+            if self._running:
+                self._root.after(UPDATE_MS, self._tick)
+            else:
+                try:
+                    self._root.destroy()
+                except tk.TclError:
+                    pass
