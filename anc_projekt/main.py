@@ -79,6 +79,14 @@ _band_last_change: float = 0.0
 _BAND_DEBOUNCE_S = 0.4
 _BAND_MIN_GAP_HZ = 20.0
 
+# ── Watchdog (Erweiterung #12) ────────────────────────────────────────────────
+# _watchdog_enabled: von main() gesetzt; _watchdog_loop liest ihn (GIL-atomar).
+# _last_callback_ts: audio_callback schreibt time.time() — lock-frei (float-Write atomar).
+# _watchdog_restarts: nur im GUI-Thread inkrementiert (WATCHDOG-RESTART-Handler).
+_watchdog_enabled: bool = False
+_last_callback_ts: float = 0.0
+_watchdog_restarts: int = 0
+
 # Notch-Bank (Erweiterung #2): Modulebene — ueberlebt START/STOP, denn
 # anc_filter wird bei jedem START neu erzeugt, die Notches sollen bleiben.
 _notch_bank = NotchBank()
@@ -207,6 +215,8 @@ def audio_callback(x_block):
     global _tpl_blocks, _tpl_capture_left
     global _ab_running, _ab_phase, _ab_cycle, _ab_blocks
     global _ab_sum_on, _ab_sum_off, _ab_n_on, _ab_n_off, _ab_done_cb
+    global _last_callback_ts
+    _last_callback_ts = time.time()   # Watchdog-Heartbeat — muss ganz am Anfang stehen
     if anc_filter is None:
         return np.zeros(len(x_block), dtype=np.float32)
     if _mic_gain != 1.0:
@@ -431,7 +441,7 @@ def make_layout(input_list, output_list,
                 default_flow=None, default_fhigh=None,
                 default_adaptive=False, default_pred=False,
                 default_tonal_on=False, default_tonal_freqs="50, 100, 150",
-                default_tonal_amp=3):
+                default_tonal_amp=3, default_watchdog=False):
     F  = ("Segoe UI", 9)
     FB = ("Segoe UI", 9, "bold")
     FH = ("Segoe UI", 8)
@@ -552,6 +562,15 @@ def make_layout(input_list, output_list,
                    enable_events=True, font=FH, background_color=_BG),
          sg.Text(f"{default_tonal_amp / 10:.1f}", key="-TONAL-AMP-LBL-",
                  size=(4, 1), font=FB, text_color=_GRN, background_color=_BG)],
+
+        _sec("WATCHDOG (Nachtbetrieb)"),
+        [sg.Checkbox("Auto-Restart (Watchdog)", key="-WATCHDOG-ON-",
+                     default=default_watchdog, enable_events=True,
+                     font=F, background_color=_BG, text_color=_DIM),
+         sg.Text("inaktiv", key="-WATCHDOG-STATUS-", size=(10, 1), font=FH,
+                 text_color=_DIM, background_color=_BG, pad=((8, 0), (0, 0))),
+         sg.Text("Neustarts: 0", key="-WATCHDOG-COUNT-", size=(14, 1), font=FH,
+                 text_color=_DIM, background_color=_BG)],
 
         [sg.HorizontalSeparator(color=_BORD, pad=((0, 0), (8, 4)))],
 
@@ -696,6 +715,23 @@ def show_pattern_manager(db: PatternDB, main_window):
     win.close()
 
 
+# ── Watchdog (Erweiterung #12) ────────────────────────────────────────────────
+def _watchdog_loop(window):
+    """Daemon-Thread: alle 5 s prüfen ob Audio-Callback noch antwortet.
+    Kriterium 'tot': letzter Callback-Timestamp > 2 s her.
+    Bei 512 Samples / 44100 Hz kommt alle 11.6 ms ein Callback —
+    2 s Pause bedeutet eindeutig Stall oder Crash.
+    Thread beendet sich selbst wenn _watchdog_enabled auf False fällt."""
+    while _watchdog_enabled:
+        time.sleep(5)
+        if not _watchdog_enabled:
+            break
+        if (audio_io and audio_io.is_running()
+                and (time.time() - _last_callback_ts) > 2.0):
+            window.write_event_value("-WATCHDOG-RESTART-", None)
+            break   # nur einmal feuern; neuer Thread startet nach Restart
+
+
 # ── Graph renderers ───────────────────────────────────────────────────────────
 def _redraw_vol_graph(window):
     g = window["-GRAPH-VOL-"]
@@ -763,6 +799,7 @@ def main():
     global step_predictor, _pred_enabled
     global _ab_running, _ab_phase, _ab_cycle, _ab_blocks
     global _ab_sum_on, _ab_sum_off, _ab_n_on, _ab_n_off, _ab_done_cb
+    global _watchdog_enabled, _watchdog_restarts
 
     def _append_log(window, msg):
         ts = datetime.now().strftime("%H:%M:%S")
@@ -803,6 +840,7 @@ def main():
     _saved_tonal_on   = bool(_settings.get("tonal_on", False))
     _saved_tonal_freqs = str(_settings.get("tonal_freqs", "50, 100, 150"))
     _saved_tonal_amp  = int(_settings.get("tonal_amp", 3))
+    _saved_watchdog   = bool(_settings.get("watchdog_on", False))
     _mic_gain         = float(_saved_gain)
     # Frequenz-Gate (Erweiterung #5): letztes Band aus settings.json
     _freq_low  = float(_settings.get("freq_low",  config.FREQ_LOW))
@@ -829,7 +867,8 @@ def main():
                     default_adaptive=_saved_adaptive, default_pred=_pred_saved,
                     default_tonal_on=_saved_tonal_on,
                     default_tonal_freqs=_saved_tonal_freqs,
-                    default_tonal_amp=_saved_tonal_amp),
+                    default_tonal_amp=_saved_tonal_amp,
+                    default_watchdog=_saved_watchdog),
         finalize=True, resizable=False, background_color=_BG,
     )
 
@@ -987,6 +1026,7 @@ def main():
                                                           _saved_tonal_freqs)),
                     "tonal_amp":           int(values.get("-TONAL-AMP-",
                                                          _saved_tonal_amp)),
+                    "watchdog_on":         bool(values.get("-WATCHDOG-ON-", False)),
                 })
             break
 
@@ -1133,12 +1173,22 @@ def main():
                     _log_timer_active = True
                     threading.Timer(60.0, _log_tick).start()
 
+                # Watchdog (Erweiterung #12): Thread starten wenn Checkbox aktiv
+                if values.get("-WATCHDOG-ON-", False):
+                    _watchdog_enabled = True
+                    _last_callback_ts = time.time()   # Basis-Timestamp setzen
+                    threading.Thread(target=_watchdog_loop, args=(window,),
+                                     daemon=True).start()
+                    window["-WATCHDOG-STATUS-"].update("aktiv", text_color=_GRN)
+
             except Exception as e:
                 sg.popup_error(f"Fehler beim Starten:\n{e}", title="Fehler",
                                background_color=_SURF, text_color=_TEXT)
 
         # ── STOP ──────────────────────────────────────────────────────────────
         elif event == "STOP":
+            _watchdog_enabled = False   # Watchdog vor manuellem STOP deaktivieren
+            window["-WATCHDOG-STATUS-"].update("inaktiv", text_color=_DIM)
             event_log.log("ANC_STOP")
             # Lernmodus (Erweiterung #8): STOP bricht eine laufende
             # Lernphase ab — ohne Audio-Stream gibt es nichts zu lernen.
@@ -1790,6 +1840,62 @@ def main():
                 title="Wirksamkeitsmessung",
                 background_color=_SURF, text_color=_TEXT,
             )
+
+        # ── WATCHDOG (Erweiterung #12) ────────────────────────────────────────
+        elif event == "-WATCHDOG-ON-":
+            want_on = bool(values["-WATCHDOG-ON-"])
+            if want_on and audio_io and audio_io.is_running():
+                _watchdog_enabled = True
+                _last_callback_ts = time.time()
+                threading.Thread(target=_watchdog_loop, args=(window,),
+                                 daemon=True).start()
+                window["-WATCHDOG-STATUS-"].update("aktiv", text_color=_GRN)
+                _append_log(window, "Watchdog aktiviert — Stream-Überwachung AN")
+            elif not want_on:
+                _watchdog_enabled = False
+                window["-WATCHDOG-STATUS-"].update("inaktiv", text_color=_DIM)
+                _append_log(window, "Watchdog deaktiviert")
+            else:
+                # Checkbox aktiviert, aber ANC läuft noch nicht — startet beim START
+                window["-WATCHDOG-STATUS-"].update("wartet...", text_color=_DIM)
+
+        elif event == "-WATCHDOG-RESTART-":
+            # Watchdog hat Stall erkannt → Stream stoppen und neu starten
+            _watchdog_restarts += 1
+            window["-WATCHDOG-COUNT-"].update(f"Neustarts: {_watchdog_restarts}")
+            window["-WATCHDOG-STATUS-"].update("Neustart...", text_color="#ff9900")
+            window["-STATUS-"].update(f"Watchdog: Neustart #{_watchdog_restarts}",
+                                      text_color="#ff9900")
+            _append_log(window, f"Watchdog: Stream-Neustart #{_watchdog_restarts}")
+            event_log.log("WATCHDOG_RESTART", extra=f"restart={_watchdog_restarts}")
+            _watchdog_enabled = False   # kein zweiter Restart während laufendem Neustart
+            _ab_running = False
+            if _learn_ui_active and spectrogram is not None:
+                spectrogram.cancel_learning()
+
+            def _do_watchdog_stop():
+                global _log_timer_active, step_predictor
+                _log_timer_active = False
+                try:
+                    if audio_io:
+                        audio_io.stop()
+                except Exception:
+                    pass
+                if anc_filter:
+                    anc_filter.stop()
+                if pattern_learner:
+                    pattern_learner.reset()
+                if step_predictor:
+                    step_predictor.stop()
+                    step_predictor = None
+                _anti_buf.clear()
+                window.write_event_value("-WATCHDOG-STOPPED-", None)
+
+            threading.Thread(target=_do_watchdog_stop, daemon=True).start()
+
+        elif event == "-WATCHDOG-STOPPED-":
+            # Stream erfolgreich gestoppt — automatischer Neustart via START-Handler
+            window.write_event_value("START", None)
 
         # ── METER TICK ────────────────────────────────────────────────────────
         elif event == "-METER-":
