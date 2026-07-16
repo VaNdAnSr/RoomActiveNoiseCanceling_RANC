@@ -120,8 +120,8 @@ PRED_MAX_CV            = 0.25   # Variationskoeffizient-Schwelle fuer Template-W
 PRED_SAFETY_MS         = 20.0   # Timer feuert so viel FRUEHER (Windows-Tick ~15.6 ms)
 PRED_MISS_LIMIT        = 2      # Fehlprognosen in Folge -> Reset + Wiedergabe-Stopp
 PRED_HIT_TOL_FRAC      = 0.25   # |Ist - Soll| < 25 % des Strides = Treffer
-PRED_LATENCY_OFFSET_MS = 0.0    # manueller Trimm auf audio_io.output_latency_ms
-                                # (bis Erweiterung #14 den echten Roundtrip misst)
+PRED_LATENCY_OFFSET_MS = 0.0    # gemessen via Erweiterung #14 (Chirp-Korrelation)
+                                # wird per "Latenz messen"-Button automatisch aktualisiert
 PRED_PERSIST_EVERY     = 10     # alle N Intervalle Timing-Statistik in die DB schreiben
 
 # Waveform-Template

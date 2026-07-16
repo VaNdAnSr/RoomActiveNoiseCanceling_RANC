@@ -4,6 +4,7 @@ import collections
 import csv
 import json
 import os
+import re
 import time
 from datetime import datetime
 
@@ -353,6 +354,55 @@ def log_status():
         pass                     # Datei gesperrt (Excel) — Eintrag entfaellt
 
 
+# ── Latenz-Messung (Erweiterung #14) ─────────────────────────────────────────
+def _measure_latency(in_idx, out_idx):
+    """
+    Round-Trip-Latenz messen: Chirp (100-4000 Hz, 50 ms) abspielen,
+    500 ms aufnehmen, FFT-Kreuzkorrelation → Peak = Latenz in ms.
+    Wirft ValueError wenn kein plausibles Signal (5-500 ms).
+    """
+    sr = config.SAMPLE_RATE
+    n_chirp = int(sr * 0.05)    # 50 ms Chirp
+    n_rec   = int(sr * 0.5)     # 500 ms Aufnahmefenster
+
+    # Chirp via Phasenintegral — kein scipy noetig
+    f_inst = np.linspace(100.0, 4000.0, n_chirp)
+    phase  = 2.0 * np.pi * np.cumsum(f_inst) / sr
+    chirp  = (0.3 * np.sin(phase)).astype(np.float32)
+    fade_n = min(64, n_chirp // 4)
+    chirp[:fade_n]  *= np.linspace(0.0, 1.0, fade_n, dtype=np.float32)
+    chirp[-fade_n:] *= np.linspace(1.0, 0.0, fade_n, dtype=np.float32)
+
+    # Wiedergabe-Puffer: Chirp vorn, Rest Stille (Nachlauf fuer Aufnahme)
+    play_buf = np.zeros(n_rec, dtype=np.float32)
+    play_buf[:n_chirp] = chirp
+
+    rec_raw = sd.playrec(play_buf, samplerate=sr, channels=1,
+                         device=(in_idx, out_idx), dtype="float32")
+    sd.wait()
+    rec = np.nan_to_num(rec_raw[:, 0], nan=0.0)
+
+    # FFT-Kreuzkorrelation O(N log N)
+    n_fft = len(rec) + len(chirp) - 1
+    corr  = np.fft.irfft(
+        np.fft.rfft(rec, n_fft) * np.conj(np.fft.rfft(chirp, n_fft)),
+        n_fft,
+    )
+
+    # Plausibles Suchfenster 5-500 ms
+    lo = int(0.005 * sr)
+    hi = min(n_fft, int(0.500 * sr))
+    peak_idx   = lo + int(np.argmax(np.abs(corr[lo:hi])))
+    latency_ms = peak_idx / sr * 1000.0
+
+    if not (5.0 <= latency_ms <= 500.0):
+        raise ValueError(
+            f"Kein klares Signal — gemessene Latenz {latency_ms:.1f} ms "
+            "(erwartet 5-500 ms). Lautstaerke pruefen oder Geraete tauschen."
+        )
+    return latency_ms
+
+
 # ── Layout ────────────────────────────────────────────────────────────────────
 def _sec(title):
     return [sg.Text(title, font=("Segoe UI", 7, "bold"), text_color=_DIM,
@@ -435,7 +485,9 @@ def make_layout(input_list, output_list,
          sg.Button("  STOP  ", button_color=(_BG, "#cc2222"), size=(11, 1),
                    font=FB, key="STOP", border_width=0, pad=((0, 4), (0, 2))),
          sg.Button("KALIBRIERUNG", button_color=(_TEXT, _MUTE), size=(14, 1),
-                   font=F, key="KALIBRIERUNG", border_width=0, pad=((0, 0), (0, 2)))],
+                   font=F, key="KALIBRIERUNG", border_width=0, pad=((0, 4), (0, 2))),
+         sg.Button("Latenz messen", button_color=(_TEXT, _MUTE), size=(13, 1),
+                   font=F, key="-LATENZ-", border_width=0, pad=((0, 0), (0, 2)))],
         [sg.Button("Aufnehmen (10s)", key="-REC-", size=(15, 1),
                    button_color=(_TEXT, _MUTE), font=FH, border_width=0,
                    pad=((4, 4), (2, 0))),
@@ -1132,6 +1184,61 @@ def main():
         elif event == "-CAL_ERR-":
             sg.popup_error(f"Kalibrierung fehlgeschlagen:\n{values[event]}", title="Fehler",
                            background_color=_SURF, text_color=_TEXT)
+            window["-STATUS-"].update("Bereit", text_color=_DIM)
+
+        # ── LATENZ-MESSUNG (Erweiterung #14) ──────────────────────────────
+        elif event == "-LATENZ-":
+            if audio_io and audio_io.is_running():
+                sg.popup_error(
+                    "ANC laeuft noch.\nBitte zuerst STOP druecken.",
+                    title="Fehler", background_color=_SURF, text_color=_TEXT)
+                continue
+            in_idx  = device_index_from_selection(values["-INPUT-"])
+            out_idx = device_index_from_selection(values["-OUTPUT-"])
+            if in_idx is None or out_idx is None:
+                sg.popup_error("Bitte zuerst Ein- und Ausgabegeraet auswaehlen.",
+                               title="Fehler", background_color=_SURF, text_color=_TEXT)
+                continue
+            window["-STATUS-"].update("Latenz-Messung laeuft...", text_color=_DIM)
+            window.refresh()
+
+            def _do_latenz(ii=in_idx, oi=out_idx):
+                try:
+                    ms = _measure_latency(ii, oi)
+                    window.write_event_value("-LATENZ-DONE-", ms)
+                except Exception as ex:
+                    window.write_event_value("-LATENZ-ERR-", str(ex))
+
+            threading.Thread(target=_do_latenz, daemon=True).start()
+
+        elif event == "-LATENZ-DONE-":
+            ms = float(values[event])
+            try:
+                cfg_path = os.path.abspath(config.__file__).replace(".pyc", ".py")
+                with open(cfg_path, "r", encoding="utf-8") as _f:
+                    _src = _f.read()
+                _new = re.sub(
+                    r"PRED_LATENCY_OFFSET_MS\s*=\s*[0-9.]+",
+                    f"PRED_LATENCY_OFFSET_MS = {ms:.1f}",
+                    _src,
+                )
+                with open(cfg_path, "w", encoding="utf-8") as _f:
+                    _f.write(_new)
+                config.PRED_LATENCY_OFFSET_MS = ms
+            except Exception as _e:
+                _append_log(window, f"Warnung: config.py nicht aktualisiert: {_e}")
+            sg.popup(
+                f"Latenz: {ms:.1f} ms — gespeichert",
+                title="Latenz-Messung",
+                background_color=_SURF, text_color=_TEXT,
+            )
+            window["-STATUS-"].update(f"Latenz {ms:.1f} ms gespeichert", text_color=_DIM)
+            _append_log(window, f"Latenz-Messung: {ms:.1f} ms → PRED_LATENCY_OFFSET_MS")
+
+        elif event == "-LATENZ-ERR-":
+            sg.popup_error(
+                f"Latenz-Messung fehlgeschlagen:\n{values[event]}",
+                title="Fehler", background_color=_SURF, text_color=_TEXT)
             window["-STATUS-"].update("Bereit", text_color=_DIM)
 
         # ── FREQUENZ-GATE (Erweiterung #5) ────────────────────────────────
