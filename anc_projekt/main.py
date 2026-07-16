@@ -31,6 +31,7 @@ from pattern_learner import PatternLearner
 from step_predictor import StepPredictor, AntiSignalBuffer
 import noise_classifier as nc
 from event_logger import LOG as event_log
+from tonal_anc import TonalSynthesizer
 
 # ── Global state ──────────────────────────────────────────────────────────────
 audio_io: AudioIO = None
@@ -81,6 +82,11 @@ _BAND_MIN_GAP_HZ = 20.0
 # Notch-Bank (Erweiterung #2): Modulebene — ueberlebt START/STOP, denn
 # anc_filter wird bei jedem START neu erzeugt, die Notches sollen bleiben.
 _notch_bank = NotchBank()
+
+# Tonale Synthese-ANC (Erweiterung #9): Gegenphasen-Sinusse fuer stationaere
+# Toene. Modulebene — ueberlebt START/STOP wie _notch_bank.
+# generate() laeuft im Audio-Thread (lock-frei), set_*() im GUI-Thread.
+_tonal_synth = TonalSynthesizer(sample_rate=config.SAMPLE_RATE)
 
 # Lernmodus (Erweiterung #8): _learn_muted liest der Audio-Callback
 # (GIL-atomares bool) — True = Gegenschall stumm, Filtergewichte laufen
@@ -224,6 +230,16 @@ def audio_callback(x_block):
     # Im Lernmodus (Erweiterung #8) bleibt auch das Template stumm.
     elif _anti_buf.active():
         y = _anti_buf.mix_into(y.astype(np.float32), time.monotonic())
+
+    # Erweiterung #9: Tonale Synthese-ANC — synthetischen Gegenphasen-Sinus
+    # addieren. Im Lernmodus stumm (kein Anti-Signal soll ausgegeben werden).
+    # Die A/B-Messung (weiter unten) setzt y bei AUS-Phase ohnehin auf Null.
+    if not _learn_muted:
+        try:
+            tonal = _tonal_synth.generate(len(x_block))
+            y = np.clip(y.astype(np.float32) + tonal, -1.0, 1.0)
+        except Exception:
+            pass  # silent fallback — Callback darf nie crashen
 
     rms = float(np.sqrt(np.mean(x_block ** 2)))
     _current_input_rms = rms
@@ -413,7 +429,9 @@ def make_layout(input_list, output_list,
                 default_input=None, default_output=None,
                 default_gain=1, default_wide=False,
                 default_flow=None, default_fhigh=None,
-                default_adaptive=False, default_pred=False):
+                default_adaptive=False, default_pred=False,
+                default_tonal_on=False, default_tonal_freqs="50, 100, 150",
+                default_tonal_amp=3):
     F  = ("Segoe UI", 9)
     FB = ("Segoe UI", 9, "bold")
     FH = ("Segoe UI", 8)
@@ -516,6 +534,24 @@ def make_layout(input_list, output_list,
                         visible=False),
          sg.Text("", key="-LEARN-STATUS-", size=(12, 1), font=FH,
                  text_color=_GRN, background_color=_BG)],
+
+        _sec("TONALE ANC"),
+        [sg.Checkbox("Tonale ANC aktiv", key="-TONAL-ON-", default=default_tonal_on,
+                     enable_events=True, font=F, background_color=_BG,
+                     text_color=_DIM)],
+        [sg.Text("Frequenzen", size=(8, 1), font=F, text_color=_DIM,
+                 background_color=_BG),
+         sg.Input(default_tonal_freqs, key="-TONAL-FREQS-", size=(22, 1), font=F,
+                  background_color=_SURF2, text_color=_TEXT),
+         sg.Button("Setzen", key="-TONAL-SET-", button_color=(_TEXT, _MUTE),
+                   font=FH, border_width=0, size=(7, 1), pad=((4, 0), (0, 0)))],
+        [sg.Text("Amplitude", size=(8, 1), font=F, text_color=_DIM,
+                 background_color=_BG),
+         sg.Slider(range=(0, 10), default_value=default_tonal_amp, resolution=1,
+                   orientation="h", key="-TONAL-AMP-", size=(22, 14),
+                   enable_events=True, font=FH, background_color=_BG),
+         sg.Text(f"{default_tonal_amp / 10:.1f}", key="-TONAL-AMP-LBL-",
+                 size=(4, 1), font=FB, text_color=_GRN, background_color=_BG)],
 
         [sg.HorizontalSeparator(color=_BORD, pad=((0, 0), (8, 4)))],
 
@@ -763,13 +799,26 @@ def main():
     _saved_adaptive = bool(_settings.get("adaptive_notch", False))
     _pred_saved    = bool(_settings.get("predictive", False))
     _pred_enabled  = _pred_saved
-    _saved_notches = [float(f) for f in _settings.get("notch_freqs", [])]  # #11
-    _mic_gain      = float(_saved_gain)
+    _saved_notches    = [float(f) for f in _settings.get("notch_freqs", [])]  # #11
+    _saved_tonal_on   = bool(_settings.get("tonal_on", False))
+    _saved_tonal_freqs = str(_settings.get("tonal_freqs", "50, 100, 150"))
+    _saved_tonal_amp  = int(_settings.get("tonal_amp", 3))
+    _mic_gain         = float(_saved_gain)
     # Frequenz-Gate (Erweiterung #5): letztes Band aus settings.json
     _freq_low  = float(_settings.get("freq_low",  config.FREQ_LOW))
     _freq_high = float(_settings.get("freq_high", config.FREQ_HIGH))
     if _freq_low > _freq_high - _BAND_MIN_GAP_HZ:      # korrupte Settings abfangen
         _freq_low, _freq_high = float(config.FREQ_LOW), float(config.FREQ_HIGH)
+
+    # Erweiterung #9: Tonale ANC aus Settings wiederherstellen
+    _tonal_synth.set_enabled(_saved_tonal_on)
+    _tonal_synth.set_amplitude(_saved_tonal_amp / 10.0)
+    try:
+        _init_tonal_freqs = [float(x.strip()) for x in _saved_tonal_freqs.split(",")
+                             if x.strip()]
+        _tonal_synth.set_freqs(_init_tonal_freqs)
+    except Exception:
+        pass   # ungueltige gespeicherte Frequenzen → leer lassen
 
     window = sg.Window(
         "RANC  —  Aktive Geraeuschdaempfung",
@@ -777,7 +826,10 @@ def main():
                     default_input=_def_in, default_output=_def_out,
                     default_gain=_saved_gain, default_wide=_saved_wide,
                     default_flow=_freq_low, default_fhigh=_freq_high,
-                    default_adaptive=_saved_adaptive, default_pred=_pred_saved),
+                    default_adaptive=_saved_adaptive, default_pred=_pred_saved,
+                    default_tonal_on=_saved_tonal_on,
+                    default_tonal_freqs=_saved_tonal_freqs,
+                    default_tonal_amp=_saved_tonal_amp),
         finalize=True, resizable=False, background_color=_BG,
     )
 
@@ -929,6 +981,12 @@ def main():
                                                            _adaptive_on)),
                     "predictive":          bool(values.get("-PRED-ON-", _pred_enabled)),
                     "notch_freqs":         list(_last_notch_freqs),              # #11
+                    "tonal_on":            bool(values.get("-TONAL-ON-",
+                                                           _tonal_synth.enabled)),
+                    "tonal_freqs":         str(values.get("-TONAL-FREQS-",
+                                                          _saved_tonal_freqs)),
+                    "tonal_amp":           int(values.get("-TONAL-AMP-",
+                                                         _saved_tonal_amp)),
                 })
             break
 
@@ -1596,6 +1654,32 @@ def main():
             else:
                 _append_log(window, "Adaptive Notch AUS — gesetzte Notches "
                                     "bleiben, Vorschlags-Popup wieder aktiv")
+
+        # ── TONALE ANC (Erweiterung #9) ──────────────────────────────────────
+        elif event == "-TONAL-ON-":
+            _tonal_synth.set_enabled(bool(values["-TONAL-ON-"]))
+            state = "AN" if _tonal_synth.enabled else "AUS"
+            _append_log(window, f"Tonale ANC {state}")
+
+        elif event == "-TONAL-SET-":
+            raw = values.get("-TONAL-FREQS-", "")
+            try:
+                parsed = [float(x.strip()) for x in raw.split(",") if x.strip()]
+                if not parsed:
+                    raise ValueError("Keine Frequenzen eingegeben")
+                _tonal_synth.set_freqs(parsed)
+                liste = ", ".join(f"{f:.0f} Hz" for f in _tonal_synth.active_freqs)
+                _append_log(window, f"Tonale ANC Frequenzen gesetzt: {liste}")
+            except Exception as _te:
+                sg.popup_error(
+                    f"Ungueltige Frequenzeingabe:\n{_te}\n\n"
+                    "Bitte kommagetrennte Zahlen eingeben, z.B. '50, 100, 150'.",
+                    title="Fehler", background_color=_SURF, text_color=_TEXT)
+
+        elif event == "-TONAL-AMP-":
+            amp = float(values["-TONAL-AMP-"]) / 10.0
+            _tonal_synth.set_amplitude(amp)
+            window["-TONAL-AMP-LBL-"].update(f"{amp:.1f}")
 
         # ── LERNMODUS (Erweiterung #8) ────────────────────────────────────────
         elif event == "-LEARN-DUR-":
