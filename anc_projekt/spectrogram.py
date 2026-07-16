@@ -496,6 +496,14 @@ class SpectrogramWindow:
         self._canvas = FigureCanvasTkAgg(fig, master=self._root)
         self._canvas.get_tk_widget().pack(fill=tk.BOTH, expand=True)
 
+        # Erweiterung #11: gespeicherte Notches VOR dem Artist-Redraw in die
+        # Freq-Liste uebernehmen — sonst bekaemen sie beim ersten Oeffnen
+        # keine Linien (unsichtbar, aber aktiv). _add_notch_direct ist hier
+        # sicher: Plot-Thread, Artists werden erst unten gezeichnet.
+        for f in self._initial_notches:
+            self._add_notch_direct(f)
+        self._initial_notches = []      # nur einmal beim ersten Oeffnen laden
+
         # Notch-Linien aus frueherer Session neu zeichnen (Fenster-Reopen —
         # _run() erzeugt Figure/Achsen jedes Mal neu, die Freq-Liste bleibt).
         self._notch_artists = {}
@@ -528,12 +536,6 @@ class SpectrogramWindow:
             fig.set_layout_engine("none")          # matplotlib >= 3.6
         except AttributeError:
             fig.set_constrained_layout(False)      # aeltere Versionen
-
-        # Erweiterung #11: gespeicherte Notches beim Fenster-Oeffnen wiederherstellen.
-        # _add_notch_direct laeuft sicher hier im Plot-Thread (vor mainloop).
-        for f in self._initial_notches:
-            self._add_notch_direct(f)
-        self._initial_notches = []      # nur einmal beim ersten Oeffnen laden
 
         self._root.after(UPDATE_MS, self._tick)
         self._root.mainloop()           # blockiert bis _on_close/stop

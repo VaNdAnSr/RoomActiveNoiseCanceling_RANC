@@ -836,7 +836,13 @@ def main():
     _saved_adaptive = bool(_settings.get("adaptive_notch", False))
     _pred_saved    = bool(_settings.get("predictive", False))
     _pred_enabled  = _pred_saved
-    _saved_notches    = [float(f) for f in _settings.get("notch_freqs", [])]  # #11
+    _saved_notches    = [float(f) for f in _settings.get("notch_freqs", [])
+                         if 1.0 <= float(f) <= config.SAMPLE_RATE / 2.0 - 1.0]  # #11
+    # #11-Fix: gespeicherte Notches SOFORT in der NotchBank aktivieren —
+    # vorher wurden sie erst beim Oeffnen des Spektrogramm-Fensters wirksam
+    # (Audio lief bis dahin ungefiltert trotz "Persistenz").
+    if _saved_notches:
+        _notch_bank.set_freqs(_saved_notches)
     _saved_tonal_on   = bool(_settings.get("tonal_on", False))
     _saved_tonal_freqs = str(_settings.get("tonal_freqs", "50, 100, 150"))
     _saved_tonal_amp  = int(_settings.get("tonal_amp", 3))
@@ -981,7 +987,15 @@ def main():
             t.daemon = True
             t.start()
 
-    _last_notch_freqs = []   # Erweiterung #13: Diff-Basis fuer NOTCH_ADD/REMOVE
+    # #11-Fix: mit den gespeicherten Notches initialisieren — sonst wischt ein
+    # App-Schliessen OHNE Spektrogramm-Oeffnen die persistierten Notches aus
+    # settings.json (Save schrieb vorher immer [] zurueck).
+    _last_notch_freqs = list(_saved_notches)   # #11: Persistenz beim Schliessen
+    # Erweiterung #13: separater Diff-Basis-Stand fuer NOTCH_ADD/REMOVE-Events.
+    # NICHT _last_notch_freqs verwenden: das wird bereits im Plot-Thread
+    # (_on_notch_change) auf den NEUEN Stand gesetzt, bevor der GUI-Thread
+    # -NOTCH-CHANGED- verarbeitet — der Diff waere immer leer.
+    _notch_diff_base = list(_saved_notches)
 
     while True:
         event, values = window.read(timeout=500)
@@ -1652,15 +1666,18 @@ def main():
             # Erweiterung #13: Diff alt/neu -> ADD/REMOVE-Ereignisse.
             # Beim Lernmodus (Satz-Ersetzung) entstehen so korrekt
             # n REMOVEs + m ADDs in einem Rutsch.
+            # #11/#13-Fix: gegen _notch_diff_base diffen — _last_notch_freqs
+            # traegt hier bereits den NEUEN Stand (Plot-Thread schreibt es in
+            # _on_notch_change), der Diff dagegen war immer leer.
             for f in freqs:
-                if f not in _last_notch_freqs:
+                if f not in _notch_diff_base:
                     event_log.log("NOTCH_ADD", freq_hz=round(f, 1),
                                   quelle=notch_src)
-            for f in _last_notch_freqs:
+            for f in _notch_diff_base:
                 if f not in freqs:
                     event_log.log("NOTCH_REMOVE", freq_hz=round(f, 1),
                                   quelle=notch_src)
-            _last_notch_freqs = list(freqs)
+            _notch_diff_base = list(freqs)
 
         # ── AUTO-NOTCH-VORSCHLAG (Erweiterung #4) ─────────────────────────────
         elif event == "-AUTO-NOTCH-":
@@ -1808,6 +1825,12 @@ def main():
         # ── A/B-WIRKSAMKEITSMESSUNG (Erweiterung #10) ─────────────────────────
         elif event == "-AB-TEST-":
             if not (audio_io and audio_io.is_running()) or _ab_running:
+                continue
+            if _learn_ui_active or _learn_muted:
+                # Lernmodus muted den Gegenschall — AN- und AUS-Phase waeren
+                # identisch, das Ergebnis (~0 dB) waere bedeutungslos.
+                window["-AB-STATUS-"].update("Nicht im Lernmodus möglich",
+                                             text_color="#ff9900")
                 continue
             _ab_phase   = 0
             _ab_cycle   = 0
