@@ -243,13 +243,43 @@ def audio_callback(x_block):
 
     # Erweiterung #9: Tonale Synthese-ANC — synthetischen Gegenphasen-Sinus
     # addieren. Im Lernmodus stumm (kein Anti-Signal soll ausgegeben werden).
-    # Die A/B-Messung (weiter unten) setzt y bei AUS-Phase ohnehin auf Null.
+    # Die A/B-Messung (direkt darunter) setzt y bei AUS-Phase ohnehin auf Null.
     if not _learn_muted:
         try:
             tonal = _tonal_synth.generate(len(x_block))
             y = np.clip(y.astype(np.float32) + tonal, -1.0, 1.0)
         except Exception:
             pass  # silent fallback — Callback darf nie crashen
+
+    # A/B-Wirksamkeitsmessung (Erweiterung #10): Zähler-Statemachine im
+    # Callback — kein Thread, kein Lock. x_block-RMS wird in beiden Phasen
+    # gesammelt (Mikrofonpegel mit/ohne Gegenschall).
+    # Review 2026-07-17: Block VOR die Visualizer-/Spektrogramm-Feeds
+    # verschoben — vorher zeigten die Anzeigen in der AUS-Phase 2 s lang
+    # ein Anti-Signal, das real gar nicht ausgegeben wurde.
+    if _ab_running:
+        x2 = float(np.mean(x_block ** 2))
+        if _ab_phase == 0:       # ANC-AN: Anti-Signal läuft normal
+            _ab_sum_on += x2
+            _ab_n_on   += 1
+        else:                    # ANC-AUS: Gegenschall stummschalten
+            y = np.zeros(len(x_block), dtype=np.float32)
+            _ab_sum_off += x2
+            _ab_n_off   += 1
+        _ab_blocks -= 1
+        if _ab_blocks <= 0:
+            _ab_phase = 1 - _ab_phase   # 0→1 oder 1→0
+            if _ab_phase == 0:          # AUS→AN = Zyklus abgeschlossen
+                _ab_cycle += 1
+            if _ab_cycle >= _AB_CYCLES:
+                _ab_running = False
+                rms_on  = np.sqrt(_ab_sum_on  / max(_ab_n_on,  1))
+                rms_off = np.sqrt(_ab_sum_off / max(_ab_n_off, 1))
+                db_val  = 20.0 * np.log10(max(rms_off, 1e-10) / max(rms_on, 1e-10))
+                if _ab_done_cb is not None:
+                    _ab_done_cb(db_val)
+            else:
+                _ab_blocks = _AB_PHASE_BLOCKS
 
     rms = float(np.sqrt(np.mean(x_block ** 2)))
     _current_input_rms = rms
@@ -299,33 +329,6 @@ def audio_callback(x_block):
     if spectrogram is not None:
         spectrogram.feed(x_block)
         spectrogram.feed_output(y)
-
-    # A/B-Wirksamkeitsmessung (Erweiterung #10): Zähler-Statemachine im
-    # Callback — kein Thread, kein Lock. x_block-RMS wird in beiden Phasen
-    # gesammelt (Mikrofonpegel mit/ohne Gegenschall).
-    if _ab_running:
-        x2 = float(np.mean(x_block ** 2))
-        if _ab_phase == 0:       # ANC-AN: Anti-Signal läuft normal
-            _ab_sum_on += x2
-            _ab_n_on   += 1
-        else:                    # ANC-AUS: Gegenschall stummschalten
-            y = np.zeros(len(x_block), dtype=np.float32)
-            _ab_sum_off += x2
-            _ab_n_off   += 1
-        _ab_blocks -= 1
-        if _ab_blocks <= 0:
-            _ab_phase = 1 - _ab_phase   # 0→1 oder 1→0
-            if _ab_phase == 0:          # AUS→AN = Zyklus abgeschlossen
-                _ab_cycle += 1
-            if _ab_cycle >= _AB_CYCLES:
-                _ab_running = False
-                rms_on  = np.sqrt(_ab_sum_on  / max(_ab_n_on,  1))
-                rms_off = np.sqrt(_ab_sum_off / max(_ab_n_off, 1))
-                db_val  = 20.0 * np.log10(max(rms_off, 1e-10) / max(rms_on, 1e-10))
-                if _ab_done_cb is not None:
-                    _ab_done_cb(db_val)
-            else:
-                _ab_blocks = _AB_PHASE_BLOCKS
 
     return y.astype(np.float32)
 
@@ -418,9 +421,23 @@ def _measure_latency(in_idx, out_idx):
     # Plausibles Suchfenster 5-500 ms
     lo = int(0.005 * sr)
     hi = min(n_fft, int(0.500 * sr))
-    peak_idx   = lo + int(np.argmax(np.abs(corr[lo:hi])))
+    win_abs    = np.abs(corr[lo:hi])
+    peak_idx   = lo + int(np.argmax(win_abs))
     latency_ms = peak_idx / sr * 1000.0
 
+    # Review 2026-07-17: Der reine Bereichs-Check war tot — argmax im
+    # Fenster [5, 500] ms liegt IMMER in diesem Bereich. Ohne echtes Echo
+    # (Box stumm, Mic ab) lieferte Rauschen eine "gemessene" Zufalls-Latenz,
+    # die dann nach config.py geschrieben wurde. Ein echter Chirp-Peak ragt
+    # um Groessenordnungen ueber den Korrelations-Rauschboden (Median).
+    peak_val  = float(win_abs[peak_idx - lo])
+    noise_ref = float(np.median(win_abs)) + 1e-12
+    if peak_val < 6.0 * noise_ref:
+        raise ValueError(
+            f"Kein klares Signal — Korrelations-Peak zu schwach "
+            f"(Peak/Rauschboden = {peak_val / noise_ref:.1f}, erwartet > 6). "
+            "Lautstaerke pruefen oder Geraete tauschen."
+        )
     if not (5.0 <= latency_ms <= 500.0):
         raise ValueError(
             f"Kein klares Signal — gemessene Latenz {latency_ms:.1f} ms "
@@ -974,7 +991,11 @@ def main():
         t = threading.Timer(_METER_S, _meter_tick)
         t.daemon = True
         t.start()
-    threading.Timer(_METER_S, _meter_tick).start()
+    # Review 2026-07-17: auch der ERSTE Timer muss daemon sein — ein
+    # non-daemon Timer haelt den Prozess nach Fensterschluss am Leben.
+    _t0 = threading.Timer(_METER_S, _meter_tick)
+    _t0.daemon = True
+    _t0.start()
 
     def _log_tick():
         # BUG-05 fix: check flag so stopped chains don't restart themselves
@@ -1061,6 +1082,12 @@ def main():
                 freq_low, freq_high = _freq_low, _freq_high
 
                 cal = load_calibration()
+                # Guard (#4): quality_ok=False → Kalibrierung nicht anwenden,
+                # sonst vergiften unplausible Werte (z.B. Delay=1) den Filter.
+                if cal and not cal.get("quality_ok", True):
+                    print("WARNUNG: Gespeicherte Kalibrierung hat "
+                          "quality_ok=False — verwende Config-Defaults.")
+                    cal = None
                 fl  = cal["filter_length"]                              if cal else config.FILTER_LENGTH
                 mu  = cal["mu"]                                         if cal else config.MU
                 spd = cal.get("secondary_path_delay",
@@ -1183,9 +1210,13 @@ def main():
                 window["-AB-TEST-"].update(disabled=False)
 
                 # BUG-05 fix: nur eine Timer-Kette starten, auch bei mehrfachem START
+                # Review 2026-07-17: daemon=True — der non-daemon 60-s-Timer
+                # blockierte den Prozess-Exit bis zu 60 s nach Fensterschluss.
                 if not _log_timer_active:
                     _log_timer_active = True
-                    threading.Timer(60.0, _log_tick).start()
+                    _lt = threading.Timer(60.0, _log_tick)
+                    _lt.daemon = True
+                    _lt.start()
 
                 # Watchdog (Erweiterung #12): Thread starten wenn Checkbox aktiv
                 if values.get("-WATCHDOG-ON-", False):
@@ -1762,6 +1793,15 @@ def main():
                 sg.popup_error(
                     "ANC laeuft nicht.\nBitte zuerst START druecken — der "
                     "Lernmodus braucht den laufenden Audio-Stream (Aufnahme).",
+                    title="Fehler", background_color=_SURF, text_color=_TEXT)
+                continue
+            # Review 2026-07-17: Gegenrichtung zum A/B-Guard — Lernmodus
+            # wuerde auch die AN-Phase der laufenden Messung muten und das
+            # Ergebnis (~0 dB) entwerten.
+            if _ab_running:
+                sg.popup_error(
+                    "A/B-Wirksamkeitsmessung laeuft noch (max. 12 s).\n"
+                    "Bitte kurz warten, dann Lernmodus starten.",
                     title="Fehler", background_color=_SURF, text_color=_TEXT)
                 continue
             _ensure_spectrogram()   # Analyse laeuft im Spektrogramm-Fenster

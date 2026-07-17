@@ -249,11 +249,24 @@ def run_calibration(device_index, status_callback=None, output_device=None):
 
     # ── Sekundaerpfad-Delay (Lautsprecher → Mikrofon) ───────────────────────
     if duplex_ok:
-        # Bug-fix: vorher max 2000 Samples = 45 ms — zu klein fuer MME-Latenz
-        # (STREAM_LATENCY=100 ms + Akustik). Neues Maximum: 8820 Samples = 200 ms.
-        secondary_path_delay = max(1, min(delay_idx, 8820))
+        # Bug-fix: vorher max 8820 Samples = 200 ms — gemessene MME-Latenz
+        # (228.8 ms) wurde geclippt. Neues Maximum: 500 ms.
+        secondary_path_delay = max(1, min(delay_idx, int(sr * 0.5)))
         _log(f"Sekundaerpfad-Delay: {secondary_path_delay} Samples "
              f"({secondary_path_delay / sr * 1000:.1f} ms)")
+        # Plausibilitaet: < 5 ms ist auf MME (~100 ms Stream-Latenz) physikalisch
+        # unmoeglich — deutet auf elektrisches Uebersprechen (Monitor-Loopback).
+        if secondary_path_delay < int(sr * 0.005):
+            _log("WARNUNG: Sekundaerpfad-Delay < 5 ms — vermutlich elektrisches "
+                 "Uebersprechen. Windows-Soundeinstellungen: 'Mithoeren' / "
+                 "Monitor-Loopback auf dem Mic-Kanal deaktivieren.")
+            quality_ok = False
+            # Unplausiblen Wert nicht uebernehmen — bisherige Kalibrierung
+            # (oder config-Default) behalten.
+            prev = load_calibration()
+            secondary_path_delay = int(
+                (prev or {}).get("secondary_path_delay",
+                                 config.SECONDARY_PATH_DELAY))
     else:
         # Im Fallback-Modus enthaelt delay_idx den unbestimmten Versatz
         # zwischen den beiden Streams → als Sekundaerpfad-Delay unbrauchbar.
