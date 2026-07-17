@@ -571,7 +571,9 @@ def make_layout(input_list, output_list,
          sg.Input(default_tonal_freqs, key="-TONAL-FREQS-", size=(22, 1), font=F,
                   background_color=_SURF2, text_color=_TEXT),
          sg.Button("Setzen", key="-TONAL-SET-", button_color=(_TEXT, _MUTE),
-                   font=FH, border_width=0, size=(7, 1), pad=((4, 0), (0, 0)))],
+                   font=FH, border_width=0, size=(7, 1), pad=((4, 0), (0, 0))),
+         sg.Button("🔍 Auto", key="-TONAL-AUTO-", button_color=(_TEXT, _MUTE),
+                   size=(8, 1), font=FH, border_width=0, pad=((4, 0), (0, 0)))],
         [sg.Text("Amplitude", size=(8, 1), font=F, text_color=_DIM,
                  background_color=_BG),
          sg.Slider(range=(0, 10), default_value=default_tonal_amp, resolution=1,
@@ -810,6 +812,49 @@ def _redraw_graph(window):
         y2 = max(_GAY0 + 0.5, min(_GAY1 - 0.5, pts[i]))
         g.draw_line((off + i - 1, y1), (off + i, y2),
                     color=_GRN if pts[i] >= 8.0 else "#1a6632", width=2)
+
+
+# ── Tonal Auto-Detect (Feature #17) ──────────────────────────────────────────
+def _detect_tonal_freqs(duration_s=2.0, top_n=3):
+    """
+    Nimmt duration_s Sekunden Mikrofon-Audio auf (sounddevice.rec),
+    berechnet FFT, gibt Top-N Peaks im Bereich 20-200 Hz zurück.
+    Läuft in separatem Thread — blockiert duration_s Sekunden.
+    Returns: (peaks: list[float], error: str)
+    """
+    import sounddevice as sd
+    sr = config.SAMPLE_RATE
+    n = int(sr * duration_s)
+    try:
+        data = sd.rec(n, samplerate=sr, channels=1, dtype='float32',
+                      device=config.INPUT_DEVICE, blocking=True)
+    except Exception as e:
+        return [], str(e)
+
+    audio = data[:, 0]
+    window = np.hanning(len(audio))
+    spectrum = np.abs(np.fft.rfft(audio * window))
+    freqs = np.fft.rfftfreq(len(audio), d=1.0 / sr)
+
+    mask = (freqs >= 20) & (freqs <= 200)
+    sub_freqs = freqs[mask]
+    sub_spec = spectrum[mask]
+
+    if len(sub_spec) == 0:
+        return [], "Kein Signal im 20-200 Hz Bereich"
+
+    sub_spec = sub_spec / (sub_spec.max() + 1e-10)
+
+    peaks = []
+    for i in range(1, len(sub_spec) - 1):
+        if (sub_spec[i] > sub_spec[i - 1] and
+                sub_spec[i] > sub_spec[i + 1] and
+                sub_spec[i] > 0.1):
+            peaks.append((sub_spec[i], sub_freqs[i]))
+
+    peaks.sort(reverse=True)
+    top_peaks = [round(f, 1) for _, f in peaks[:top_n]]
+    return sorted(top_peaks), ""
 
 
 # ── Main ──────────────────────────────────────────────────────────────────────
@@ -1794,6 +1839,36 @@ def main():
                     f"Ungueltige Frequenzeingabe:\n{_te}\n\n"
                     "Bitte kommagetrennte Zahlen eingeben, z.B. '50, 100, 150'.",
                     title="Fehler", background_color=_SURF, text_color=_TEXT)
+
+        elif event == "-TONAL-AUTO-":
+            window["-TONAL-AUTO-"].update("⏳")
+
+            def _auto_worker():
+                if audio_io and audio_io.is_running():
+                    window.write_event_value(
+                        "-TONAL-AUTO-DONE-",
+                        "FEHLER: ANC muss gestoppt sein für Auto-Detect "
+                        "(gleichzeitige Streams nicht möglich)")
+                    return
+                peaks, err = _detect_tonal_freqs(duration_s=2.0, top_n=3)
+                if err and not peaks:
+                    window.write_event_value("-TONAL-AUTO-DONE-", f"FEHLER: {err}")
+                else:
+                    freq_str = ", ".join(f"{f:.0f}" for f in peaks)
+                    window.write_event_value("-TONAL-AUTO-DONE-", freq_str)
+
+            threading.Thread(target=_auto_worker, daemon=True).start()
+
+        elif event == "-TONAL-AUTO-DONE-":
+            result = values["-TONAL-AUTO-DONE-"]
+            window["-TONAL-AUTO-"].update("🔍 Auto")
+            if result.startswith("FEHLER"):
+                sg.popup_error(result, title="Auto-Detect Fehler",
+                               background_color=_SURF, text_color=_TEXT)
+            else:
+                window["-TONAL-FREQS-"].update(result)
+                _append_log(window,
+                            f"Auto-Detect: {result} Hz erkannt — bitte 'Setzen' klicken")
 
         elif event == "-TONAL-AMP-":
             amp = float(values["-TONAL-AMP-"]) / 10.0
