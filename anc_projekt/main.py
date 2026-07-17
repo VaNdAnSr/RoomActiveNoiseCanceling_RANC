@@ -246,7 +246,7 @@ def audio_callback(x_block):
     # Die A/B-Messung (direkt darunter) setzt y bei AUS-Phase ohnehin auf Null.
     if not _learn_muted:
         try:
-            tonal = _tonal_synth.generate(len(x_block))
+            tonal = _tonal_synth.generate(len(x_block), error=x_block)
             y = np.clip(y.astype(np.float32) + tonal, -1.0, 1.0)
         except Exception:
             pass  # silent fallback — Callback darf nie crashen
