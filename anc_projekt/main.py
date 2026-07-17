@@ -664,6 +664,9 @@ def make_layout(input_list, output_list,
                    pad=((0, 4), (0, 6))),
          sg.Button("Protokoll", key="-EXPORT-LOG-", size=(10, 1),
                    button_color=(_TEXT, _MUTE), font=FH, border_width=0,
+                   pad=((0, 4), (0, 6))),
+         sg.Button("📊 Dashboard", key="-DASHBOARD-", size=(13, 1),
+                   button_color=(_TEXT, _MUTE), font=FH, border_width=0,
                    pad=((0, 0), (0, 6)))],
     ]
 
@@ -1650,6 +1653,20 @@ def main():
                          f"Die Datei wird angelegt unter:\n{config.EVENTS_FILE}",
                          title="Laermprotokoll",
                          background_color=_SURF, text_color=_TEXT)
+
+        # ── DASHBOARD (Feature #19) ───────────────────────────────────────────
+        elif event == "-DASHBOARD-":
+            # Startet dashboard.py als eigenständigen Subprozess (eigenes Fenster).
+            # Daemon-Thread verhindert, dass der Subprozess main.py blockiert.
+            def _open_dashboard():
+                import subprocess
+                subprocess.run(
+                    [sys.executable,
+                     os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                  "dashboard.py")]
+                )
+            threading.Thread(target=_open_dashboard, daemon=True).start()
+            _append_log(window, "Langzeit-Dashboard geöffnet")
 
         # ── PATTERN CALLBACKS ─────────────────────────────────────────────────
         elif event == "-PATTERN_MATCH-":
