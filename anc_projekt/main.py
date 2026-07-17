@@ -579,6 +579,10 @@ def make_layout(input_list, output_list,
                    enable_events=True, font=FH, background_color=_BG),
          sg.Text(f"{default_tonal_amp / 10:.1f}", key="-TONAL-AMP-LBL-",
                  size=(4, 1), font=FB, text_color=_GRN, background_color=_BG)],
+        [sg.Text("LMS:", font=F, size=(4, 1), text_color=_MUTE,
+                 background_color=_BG),
+         sg.Text("—", key="-TONAL-LMS-STATUS-", font=F, size=(40, 1),
+                 text_color="#88cc88", background_color=_BG)],
 
         _sec("WATCHDOG (Nachtbetrieb)"),
         [sg.Checkbox("Auto-Restart (Watchdog)", key="-WATCHDOG-ON-",
@@ -2048,6 +2052,17 @@ def main():
                             txt, text_color=_GRN if ps["armed"] else _TEXT)
                     else:
                         window["-PRED-"].update("—", text_color=_DIM)
+                # ── LMS-Amplituden-Anzeige (Feature #18) ─────────────────────
+                if _tonal_synth is not None and _tonal_synth.enabled:
+                    amps = _tonal_synth.get_amplitudes()
+                    if amps:
+                        lms_text = "  ".join(
+                            f"{f:.0f}Hz:{a:.2f}" for f, a in sorted(amps.items()))
+                    else:
+                        lms_text = "—"
+                else:
+                    lms_text = "—"
+                window["-TONAL-LMS-STATUS-"].update(lms_text)
 
     # ── Cleanup ───────────────────────────────────────────────────────────────
     _meter_timer_active = False
