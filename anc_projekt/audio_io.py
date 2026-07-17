@@ -66,6 +66,13 @@ class AudioIO:
         self._stopping = False
         self._fade_samples = int(config.SAMPLE_RATE * config.FADE_MS / 1000.0)
         self._fade_pos = 0
+        # Review 2026-07-17: Warmup-Zustand schon HIER initialisieren —
+        # der Callback feuert sofort nach stream.start(); wurden die
+        # Attribute erst danach in start() gesetzt, warfen die ersten
+        # Callbacks AttributeError (still verschluckt -> Ausgabe 0).
+        self._warmup_pos = 0
+        self._warmup_samples = int(config.SAMPLE_RATE * 0.15)
+        self._fade_out_done = False
         self.latency_ms = 0.0
         self.output_latency_ms = 0.0   # Erweiterung #16: nur Ausgaberichtung
         # Aktiver Host-Modus nach start(): "WASAPI Exclusive" | "MME" | "Standard"
@@ -119,6 +126,14 @@ class AudioIO:
         last_err = None
         self.host_mode = None
         self.fallback_warning = None
+        # Review 2026-07-17: Fade-/Warmup-Zustand VOR stream.start() setzen —
+        # der Callback laeuft sofort los; ein Reset NACH dem Start setzte
+        # _fade_pos mitten im Stream zurueck (Fade begann doppelt).
+        self._stopping = False
+        self._fade_pos = 0
+        self._fade_out_done = False
+        self._warmup_pos = 0
+        self._warmup_samples = int(config.SAMPLE_RATE * 0.15)  # 150ms Stille vor Fade-in
         for devs, extra, mode in attempts:
             for lat in (config.STREAM_LATENCY, "low"):
                 try:
@@ -148,10 +163,6 @@ class AudioIO:
         if self._stream is None:
             raise RuntimeError(f"Audiostream konnte nicht gestartet werden: {last_err}")
         self._running = True
-        self._stopping = False
-        self._fade_pos = 0
-        self._warmup_pos = 0
-        self._warmup_samples = int(config.SAMPLE_RATE * 0.15)  # 150ms Stille vor Fade-in
         self.latency_ms = round(
             (self._stream.latency[0] + self._stream.latency[1]) * 1000.0, 1
         )
@@ -207,9 +218,17 @@ class AudioIO:
                 # y[chunk:] bleibt bei voller Amplitude (Fade abgeschlossen)
                 self._fade_pos += chunk
 
-            # Fade-out beim Stoppen (ein Block reicht: 11 ms < Ohrwahrnehmung)
+            # Fade-out beim Stoppen (ein Block reicht: 11 ms < Ohrwahrnehmung).
+            # Review 2026-07-17: nur EINMAL faden, danach Stille — vorher
+            # wurde die 1->0-Kurve bei JEDEM Block waehrend der ~100 ms
+            # Stop-Phase neu angewendet: Amplitude sprang nach jedem Block
+            # auf voll zurueck (Saegezahn-Knattern im Blocktakt).
             if self._stopping:
+                if self._fade_out_done:
+                    outdata[:] = 0
+                    return
                 y *= _fade_curve(frames, fade_in=False)
+                self._fade_out_done = True
 
             outdata[:, 0] = np.clip(y, -0.9, 0.9)
         except Exception:

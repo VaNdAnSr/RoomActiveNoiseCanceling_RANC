@@ -174,9 +174,11 @@ class PatternLearner:
                 label, conf, reason = nc.classify(snapshot)
                 # BUG-09 fix: _check_convergence gibt Callback-Info zurück;
                 # Callbacks werden NACH Lock-Freigabe ausgelöst.
-                with self._lock:
-                    cb = self._check_convergence(fp, weights, attenuation_db,
-                                                  label, conf, reason)
+                # Review 2026-07-17: _check_convergence lockt selbst
+                # feingranular — DB-I/O laeuft NICHT mehr unter self._lock
+                # (feed() im Audio-Callback wartete sonst auf SQLite/np.save).
+                cb = self._check_convergence(fp, weights, attenuation_db,
+                                             label, conf, reason)
                 if cb:
                     cb_type, cb_args = cb
                     if cb_type == "protected" and self.on_signal_protected:
@@ -292,45 +294,56 @@ class PatternLearner:
     def _check_convergence(self, fingerprint, weights, attenuation_db,
                            label, conf, reason):
         """
-        Muss unter self._lock aufgerufen werden.
+        Wird NUR vom _fp_worker-Thread aufgerufen (einzelner Consumer —
+        keine nebenlaeufigen Aufrufe dieser Methode).
+        Lock-Disziplin (Review 2026-07-17): self._lock wird nur fuer die
+        kurzen Zustands-Updates gehalten. Die DB-Zugriffe (SQLite-Commit +
+        np.save, zusammen zig Millisekunden) laufen AUSSERHALB des Locks —
+        vorher wartete feed() im Audio-Callback auf genau diesen Lock und
+        der Audio-Thread blockierte auf Disk-I/O (hoerbarer Glitch bei
+        jedem Pattern-Save).
         BUG-09 fix: feuert KEINE Callbacks direkt — gibt stattdessen
         (typ, args) zurück; Aufrufer feuert den Callback NACH Lock-Freigabe.
         BUG-10 fix: label/conf/reason werden vom Aufrufer (_fp_worker) AUSSERHALB
         des Locks vorberechnet — classify() läuft nicht mehr unter Lock.
         """
-        if attenuation_db < CONVERGENCE_ATT_DB:
-            self._stable_since = None
-            return None
-        now = datetime.now().timestamp()
-        if self._stable_since is None:
+        with self._lock:
+            if attenuation_db < CONVERGENCE_ATT_DB:
+                self._stable_since = None
+                return None
+            now = datetime.now().timestamp()
+            if self._stable_since is None:
+                self._stable_since = now
+                return None
+            if now - self._stable_since < CONVERGENCE_SECS:
+                return None
             self._stable_since = now
-            return None
-        if now - self._stable_since < CONVERGENCE_SECS:
-            return None
-        self._stable_since = now
-
-        self._last_label, self._last_confidence, self._last_reason = label, conf, reason
+            self._last_label, self._last_confidence, self._last_reason = \
+                label, conf, reason
 
         if label != nc.NUISANCE:
             if label in (nc.SPEECH, nc.MUSIC):
                 return ("protected", (label, reason))
             return None
 
+        # DB-Zugriffe OHNE self._lock (s. Docstring)
         match = self._db.find_best_match(fingerprint, MATCH_THRESHOLD,
                                          exclude_type=FOOTSTEP_TYPE)
         if match:
             self._db.update_usage(match["id"], attenuation_db)
             self._db.update_weights(match["id"], weights)
-            if self._current_id != match["id"]:
-                self._current_id = match["id"]
-                self._current_name = match["name"]
-                self._current_score = match["score"]
-                return ("matched", (match["name"], match["score"]))
+            with self._lock:
+                if self._current_id != match["id"]:
+                    self._current_id = match["id"]
+                    self._current_name = match["name"]
+                    self._current_score = match["score"]
+                    return ("matched", (match["name"], match["score"]))
         else:
             name = f"Muster {datetime.now().strftime('%d.%m %H:%M')}"
             self._db.save_pattern(name, fingerprint, weights, attenuation_db,
                                   noise_type=nc.NUISANCE, confidence=round(conf, 3))
-            self._current_name = name
-            self._current_score = 1.0
+            with self._lock:
+                self._current_name = name
+                self._current_score = 1.0
             return ("saved", (name,))
         return None

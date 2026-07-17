@@ -396,7 +396,10 @@ class SpectrogramWindow:
 
         # ── Tk + Figure (alles NUR in diesem Thread anfassen!) ────────
         self._root = tk.Tk()
-        self._root.title("RANC — Spektrogramm Vor/Nach 20–500 Hz (30 s)")
+        # Review 2026-07-17: Titel aus den Konstanten — war auf "20-500 Hz"
+        # hardcodiert, obwohl FREQ_MAX inzwischen 4000 Hz ist.
+        self._root.title("RANC — Spektrogramm Vor/Nach %.0f–%.0f Hz (%.0f s)"
+                         % (FREQ_MIN, FREQ_MAX, TIME_SPAN_S))
         self._root.configure(bg=_BG_FIG)
         self._root.protocol("WM_DELETE_WINDOW", self._on_close)
 
