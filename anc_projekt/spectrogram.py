@@ -541,7 +541,16 @@ class SpectrogramWindow:
             fig.set_constrained_layout(False)      # aeltere Versionen
 
         self._root.after(UPDATE_MS, self._tick)
-        self._root.mainloop()           # blockiert bis _on_close/stop
+        try:
+            self._root.mainloop()       # blockiert bis _on_close/stop
+        except Exception:
+            try:
+                import traceback as _tb
+                _log = os.path.join(os.path.dirname(__file__), "spectro_errors.log")
+                with open(_log, "a", encoding="utf-8") as _f:
+                    _f.write(f"{datetime.now().isoformat()} [MAINLOOP]\n{_tb.format_exc()}\n")
+            except Exception:
+                pass
         self._running = False
 
     def _on_close(self):
@@ -1109,12 +1118,24 @@ class SpectrogramWindow:
                 self._canvas.draw_idle()
 
         except Exception:
-            pass   # kein Crash-Popup im Daemon-Thread
+            # Fehler loggen statt still schlucken — hilft bei "Fenster schliesst sich von selbst"
+            try:
+                import traceback as _tb
+                _log = os.path.join(os.path.dirname(__file__), "spectro_errors.log")
+                with open(_log, "a", encoding="utf-8") as _f:
+                    _f.write(f"{datetime.now().isoformat()} [TICK]\n{_tb.format_exc()}\n")
+            except Exception:
+                pass
 
         finally:
             if self._running:
-                self._root.after(UPDATE_MS, self._tick)
-            else:
+                try:
+                    self._root.after(UPDATE_MS, self._tick)
+                except tk.TclError:
+                    # Root wurde extern zerstoert (Race mit modal-Dialog o.ae.) —
+                    # Flag zuruecksetzen, damit _run() sauber beendet.
+                    self._running = False
+            if not self._running:
                 try:
                     self._root.destroy()
                 except tk.TclError:
