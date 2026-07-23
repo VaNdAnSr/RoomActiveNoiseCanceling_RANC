@@ -90,6 +90,11 @@ class PatternDB:
             ("timing_std_ms",  "REAL"),      # Streuung des Schrittabstands
             ("waveform_len",   "INTEGER"),   # Template-Laenge in Samples
             ("waveform_file",  "TEXT"),      # .npy-Pfad des Waveform-Templates
+            # Erweiterung #22 — Pattern-DB Cleanup:
+            # gain direkt in der DB statt als single-float .npy-Datei.
+            # Alte weight_file-Eintraege (Footstep-Muster mit np.array([1.0]))
+            # werden nicht migriert, aber auch nicht mehr neu geschrieben.
+            ("gain",           "REAL DEFAULT 1.0"),
         ]:
             try:
                 self._conn.execute(f"ALTER TABLE patterns ADD COLUMN {col} {defn}")
@@ -99,18 +104,31 @@ class PatternDB:
 
     def save_pattern(self, name, fingerprint, weights, attenuation_db,
                      noise_type=None, confidence=0.0):
+        """
+        weights=None oder ein 1-Element-Array -> kein .npy-File, gain in DB-Spalte.
+        Vollstaendige Filter-Gewicht-Arrays werden weiterhin als .npy gespeichert.
+        (Erweiterung #22: beseitigt .npy-Overhead fuer reine Gain-Skalare.)
+        """
         ts = int(datetime.now().timestamp() * 1000)
-        weight_file = os.path.join(WEIGHTS_DIR, f"pattern_{ts}.npy")
-        np.save(weight_file, weights.astype(np.float64))
+        gain_only = (weights is None or
+                     (hasattr(weights, "__len__") and len(weights) <= 1))
+        if gain_only:
+            # Gain-only: Skalar in DB, kein .npy schreiben
+            gain_val = float(weights[0]) if (weights is not None and len(weights)) else 1.0
+            weight_file = ""
+        else:
+            gain_val = 1.0
+            weight_file = os.path.join(WEIGHTS_DIR, f"pattern_{ts}.npy")
+            np.save(weight_file, weights.astype(np.float64))
         with self._lock:
             cur = self._conn.execute(
                 """INSERT INTO patterns
                    (name, fingerprint, weight_file, created_at, avg_attenuation,
-                    noise_type, confidence)
-                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                    noise_type, confidence, gain)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
                 (name, json.dumps(fingerprint.tolist()), weight_file,
                  datetime.now().isoformat(timespec="seconds"), round(attenuation_db, 2),
-                 noise_type, round(confidence, 3))
+                 noise_type, round(confidence, 3), round(gain_val, 6))
             )
             self._conn.commit()
             return cur.lastrowid
@@ -124,7 +142,7 @@ class PatternDB:
                       deren weight_file enthaelt nur einen Platzhalter-Gain).
         Beide None -> bisheriges Verhalten (alle Muster).
         """
-        query = "SELECT id, name, fingerprint, weight_file, noise_type FROM patterns"
+        query = "SELECT id, name, fingerprint, weight_file, noise_type, gain FROM patterns"
         params = ()
         if only_type is not None:
             query += " WHERE noise_type = ?"
@@ -143,10 +161,17 @@ class PatternDB:
 
         if best_row is None or best_score < threshold:
             return None
-        try:
-            weights = np.load(best_row["weight_file"])
-        except (FileNotFoundError, ValueError):
-            return None
+        # Weights laden: volles .npy-Array (NUISANCE-Filter) oder gain-Fallback
+        wf = best_row["weight_file"] or ""
+        if wf:
+            try:
+                weights = np.load(wf)
+            except (FileNotFoundError, ValueError):
+                # Datei fehlt → gain aus DB-Spalte verwenden (rueckwaertskompatibel)
+                weights = np.array([float(best_row["gain"] or 1.0)])
+        else:
+            # Gain-only Muster (Erweiterung #22): kein .npy vorhanden
+            weights = np.array([float(best_row["gain"] or 1.0)])
         return {"id": best_row["id"], "name": best_row["name"],
                 "score": round(best_score, 3), "weights": weights}
 
@@ -172,8 +197,27 @@ class PatternDB:
             row = self._conn.execute(
                 "SELECT weight_file FROM patterns WHERE id = ?", (pattern_id,)
             ).fetchone()
-            if row:
+            if row and row["weight_file"]:
                 np.save(row["weight_file"], weights.astype(np.float64))
+
+    # ── Erweiterung #22: Gain-Spalte (ersetzt single-float .npy) ────────────
+
+    def get_gain(self, pattern_id) -> float:
+        """Gain-Skalar direkt aus der DB-Spalte (default 1.0)."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT gain FROM patterns WHERE id = ?", (pattern_id,)
+            ).fetchone()
+        return float(row["gain"] or 1.0) if row else 1.0
+
+    def update_gain(self, pattern_id, gain: float):
+        """Gain-Skalar direkt in der DB-Spalte aktualisieren (kein .npy)."""
+        with self._lock:
+            self._conn.execute(
+                "UPDATE patterns SET gain = ? WHERE id = ?",
+                (round(float(gain), 6), pattern_id)
+            )
+            self._conn.commit()
 
     # ── Erweiterung #16: Timing-Statistik + Waveform-Template ──────────────
 

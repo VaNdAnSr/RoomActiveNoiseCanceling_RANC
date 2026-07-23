@@ -155,7 +155,8 @@ class PatternLearner:
         if n > 1e-9:
             mean_fp = mean_fp / n
         name = f"Gang {datetime.now().strftime('%d.%m %H:%M')}"
-        pid = self._db.save_pattern(name, mean_fp, np.array([1.0]), 0.0,
+        # Erweiterung #22: gain=1.0 direkt in DB-Spalte statt als .npy (None → gain-only)
+        pid = self._db.save_pattern(name, mean_fp, None, 0.0,
                                     noise_type=FOOTSTEP_TYPE,
                                     confidence=round(conf, 3))
         self._db.save_timing_waveform(pid, 0.0, 0.0, template)
