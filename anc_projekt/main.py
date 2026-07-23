@@ -1348,6 +1348,7 @@ def main():
                         idx,
                         status_callback=lambda m: window.write_event_value("-CAL_MSG-", m),
                         output_device=oidx,
+                        n_sweeps=config.CALIBRATION_SWEEPS,
                     )
                     window.write_event_value("-CAL_DONE-", result)
                 except Exception as ex:

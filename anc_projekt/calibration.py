@@ -108,7 +108,8 @@ def _split_sweep(device_index, output_device, sweep, sr):
 
 # ── Kalibrierung ─────────────────────────────────────────────────────────────
 
-def run_calibration(device_index, status_callback=None, output_device=None):
+def run_calibration(device_index, status_callback=None, output_device=None,
+                    n_sweeps: int = 1):
     def _log(msg):
         if status_callback:
             status_callback(msg)
@@ -141,19 +142,23 @@ def run_calibration(device_index, status_callback=None, output_device=None):
     sweep[:fade_n] *= np.linspace(0.0, 1.0, fade_n, dtype=np.float32)
     sweep[-fade_n:] *= np.linspace(1.0, 0.0, fade_n, dtype=np.float32)
 
-    # ── Phase 3: Sweep abspielen + aufnehmen ────────────────────────────────
+    # ── Phase 3: Sweep(s) abspielen + aufnehmen (kohärente Mittelung) ───────
     # Erst Duplex-Stream versuchen (praezises Timing); wenn der Treiber das
     # nicht kann (MME/WDM-KS scheitern hier oft, obwohl Ton-Test und
     # Mic-Pegel einzeln laufen) → Fallback auf getrennte Streams.
-    _log("Starte Kalibrierungsmessung — Lautstaerke auf mittleren Pegel stellen...")
+    # n_sweeps > 1: kohärente Mittelung → SNR steigt um √n_sweeps.
+    # Stiller Vorlauf muss nur EINMAL gemessen werden (Phase 1).
+    _log(f"Starte Kalibrierungsmessung"
+         f"{' (1/' + str(n_sweeps) + ')' if n_sweeps > 1 else ''}"
+         " — Lautstaerke auf mittleren Pegel stellen...")
     duplex_ok = True
     try:
-        recorded = _duplex_sweep(device_index, out_dev, sweep, sr)
+        rec_first = _duplex_sweep(device_index, out_dev, sweep, sr)
     except Exception as e_duplex:
         duplex_ok = False
         _log(f"Duplex-Stream nicht moeglich — nutze getrennte Streams... ({e_duplex})")
         try:
-            recorded = _split_sweep(device_index, out_dev, sweep, sr)
+            rec_first = _split_sweep(device_index, out_dev, sweep, sr)
         except Exception as e_split:
             raise RuntimeError(
                 "Kalibrierung fehlgeschlagen — weder Duplex- noch getrennte "
@@ -162,6 +167,22 @@ def run_calibration(device_index, status_callback=None, output_device=None):
                 f"Fallback-Fehler: {e_split}\n"
                 "Ein- und Ausgabegeraet pruefen (gleiche Samplerate 44100 Hz?)."
             )
+
+    # Akkumulator fuer kohärente Mittelung (float64 verhindert Rundungsfehler)
+    recorded_accum = rec_first.astype(np.float64)
+    for sweep_i in range(1, n_sweeps):
+        _log(f"Sweep {sweep_i + 1}/{n_sweeps}...")
+        try:
+            rec_i = (_duplex_sweep(device_index, out_dev, sweep, sr)
+                     if duplex_ok
+                     else _split_sweep(device_index, out_dev, sweep, sr))
+            # Laengenunterschiede (Split-Modus kann variieren) sicher handhaben
+            L = min(len(recorded_accum), len(rec_i))
+            recorded_accum[:L] += rec_i[:L].astype(np.float64)
+        except Exception as e_sw:
+            _log(f"Sweep {sweep_i + 1}/{n_sweeps} fehlgeschlagen: {e_sw} — uebersprungen")
+
+    recorded = (recorded_accum / n_sweeps).astype(np.float32)
 
     # NaN/Inf entfernen — manche Treiber liefern Muell-Samples, die die
     # Kreuzkorrelation komplett zu NaN machen wuerden.

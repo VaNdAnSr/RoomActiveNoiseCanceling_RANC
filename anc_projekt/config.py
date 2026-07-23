@@ -120,7 +120,7 @@ PRED_MAX_CV            = 0.25   # Variationskoeffizient-Schwelle fuer Template-W
 PRED_SAFETY_MS         = 20.0   # Timer feuert so viel FRUEHER (Windows-Tick ~15.6 ms)
 PRED_MISS_LIMIT        = 2      # Fehlprognosen in Folge -> Reset + Wiedergabe-Stopp
 PRED_HIT_TOL_FRAC      = 0.25   # |Ist - Soll| < 25 % des Strides = Treffer
-PRED_LATENCY_OFFSET_MS = 0.0    # gemessen via Erweiterung #14 (Chirp-Korrelation)
+PRED_LATENCY_OFFSET_MS = 230.7    # gemessen via Erweiterung #14 (Chirp-Korrelation)
                                 # wird per "Latenz messen"-Button automatisch aktualisiert
 PRED_PERSIST_EVERY     = 10     # alle N Intervalle Timing-Statistik in die DB schreiben
 
@@ -138,3 +138,9 @@ TPL_MATCH_THRESHOLD    = 0.80   # Fingerprint-Score fuer Schrittmuster (Impulse
 TPL_NEW_MIN_IMPACTS    = 3      # so viele konsistente Impulse bis NEUES Muster angelegt wird
 TPL_NEW_SELF_SIM       = 0.80   # Mindest-Selbstaehnlichkeit der Kandidaten untereinander
 FOOTSTEP_NOISE_TYPE    = "footstep_waveform"   # noise_type in patterns-Tabelle
+
+# ── Sweep-Kalibrierung (Erweiterung #23) ──────────────────────────────
+# Anzahl der Sweep-Durchläufe bei der Kalibrierung. Mehrere Durchläufe
+# werden kohärent gemittelt → SNR steigt um √N.
+# 1 = kein Mehraufwand, 3 = +4.8 dB SNR-Gewinn (~9 s extra).
+CALIBRATION_SWEEPS = 3
