@@ -1,6 +1,6 @@
 # RANC — Projektstand & Roadmap
 *Active Noise Cancellation für Windows 11 — Mathias Bitschnau*
-*Letzte Aktualisierung: 2026-07-17*
+*Letzte Aktualisierung: 2026-07-23*
 
 ---
 
@@ -37,6 +37,10 @@
 | 14 | **Latenz-Messung** | Chirp-Kreuzkorrelation → Round-Trip ms anzeigen | 84db7b5 |
 | 16 | **Prädiktiver Schritt-ANC** | Schrittmuster erkennen, Timing vorhersagen, Anti-Signal PRE-triggern | a7cfdd9 |
 | –  | **Adaptiver TonalSynthesizer** | Quadratur-Oszillator + LMS-Amplitudenadaption pro Frequenz | 39e5a97 |
+| 20 | **Frequenz-Drift-Tracking** | TonalSynthesizer erkennt frequenzdriftende Töne (Netzbrumm kalt→warm) und verschiebt die Synthese-Hz in ±0,5 Hz-Schritten automatisch nach | 745ea57 |
+| 21 | **Nachtbetrieb-Modus** | `python main.py --nacht`: Auto-START nach 2s, kein Spektrogramm, Watchdog automatisch an, Popups in Log-Widget umgeleitet | 5fe322d |
+| 22 | **Pattern-DB Cleanup** | `gain`-Spalte direkt in der DB statt single-float `.npy`-Datei; `get_gain()` / `update_gain()`; Footstep-Muster schreiben keine `.npy` mehr | fd2a5e0 |
+| 23 | **Sweep-Kalibrierung mitteln** | `run_calibration(n_sweeps=3)` — kohärente Mittelung mehrerer Sweep-Durchläufe, SNR-Gewinn ~+4,8 dB; `CALIBRATION_SWEEPS = 3` in config.py | ef134b4 |
 
 ### Details #16 — Prädiktiver Schritt-ANC
 - `step_predictor.py` (neu): `StepPredictor` Daemon + `AntiSignalBuffer` (lock-freier Slot nach NotchBank-Muster)
@@ -50,10 +54,7 @@
 
 ## 📋 Geplant / dokumentiert (noch nicht umgesetzt)
 
-### #15 — Pattern-DB ehrlich machen *(Mittel)*
-Kritischer Befund: `get_weights()` liefert aktuell nur einen einzigen Gain-Skalar. Die ganze .npy-Infrastruktur für einen Wert.
-- Option A: radikal vereinfachen (Gain als Spalte, .npy weg)
-- Option B: sinnvoll erweitern — pro Muster den Notch-Satz speichern (durch #16 teilweise schon angegangen via `waveform_file`)
+*(kein offener Punkt hier — #22 hat den Gain-Overhead bereinigt)*
 
 ---
 
