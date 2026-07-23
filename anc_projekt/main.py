@@ -2164,12 +2164,18 @@ def main():
                             txt, text_color=_GRN if ps["armed"] else _TEXT)
                     else:
                         window["-PRED-"].update("—", text_color=_DIM)
-                # ── LMS-Amplituden-Anzeige (Feature #18) ─────────────────────
+                # ── LMS-Amplituden-Anzeige + Drift-Info (#18 + #20) ──────────
                 if _tonal_synth is not None and _tonal_synth.enabled:
-                    amps = _tonal_synth.get_amplitudes()
+                    amps   = _tonal_synth.get_amplitudes()
+                    drifts = _tonal_synth.get_drift_status()
                     if amps:
-                        lms_text = "  ".join(
-                            f"{f:.0f}Hz:{a:.2f}" for f, a in sorted(amps.items()))
+                        parts = []
+                        for f, a in sorted(amps.items()):
+                            actual = drifts.get(f, f)
+                            drift_txt = (f"→{actual:.1f}Hz"
+                                         if abs(actual - f) >= 0.1 else "")
+                            parts.append(f"{f:.0f}Hz:{a:.2f}{drift_txt}")
+                        lms_text = "  ".join(parts)
                     else:
                         lms_text = "—"
                 else:
