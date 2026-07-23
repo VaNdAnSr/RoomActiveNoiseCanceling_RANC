@@ -1,4 +1,5 @@
 import sys
+import argparse
 import threading
 import collections
 import csv
@@ -870,6 +871,14 @@ def main():
     global _ab_sum_on, _ab_sum_off, _ab_n_on, _ab_n_off, _ab_done_cb
     global _watchdog_enabled, _watchdog_restarts, _last_callback_ts
 
+    # ── Erweiterung #21: Nachtbetrieb-Modus ──────────────────────────────────
+    # parse_known_args() ignoriert unbekannte Argumente (kein Konflikt mit
+    # anderen CLI-Tools). --nacht: Auto-START, kein Spektrogramm, Watchdog an.
+    _ap = argparse.ArgumentParser(add_help=False)
+    _ap.add_argument("--nacht", action="store_true", help="Nachtbetrieb-Modus")
+    _args, _ = _ap.parse_known_args()
+    nacht_mode = _args.nacht
+
     def _append_log(window, msg):
         ts = datetime.now().strftime("%H:%M:%S")
         window["-EVLOG-"].update(f"[{ts}] {msg}\n", append=True)
@@ -915,7 +924,7 @@ def main():
     _saved_tonal_on   = bool(_settings.get("tonal_on", False))
     _saved_tonal_freqs = str(_settings.get("tonal_freqs", "50, 100, 150"))
     _saved_tonal_amp  = int(_settings.get("tonal_amp", 3))
-    _saved_watchdog   = bool(_settings.get("watchdog_on", False))
+    _saved_watchdog   = True if nacht_mode else bool(_settings.get("watchdog_on", False))
     _mic_gain         = float(_saved_gain)
     # Frequenz-Gate (Erweiterung #5): letztes Band aus settings.json
     _freq_low  = float(_settings.get("freq_low",  config.FREQ_LOW))
@@ -934,7 +943,8 @@ def main():
         pass   # ungueltige gespeicherte Frequenzen → leer lassen
 
     window = sg.Window(
-        "RANC  —  Aktive Geraeuschdaempfung",
+        "RANC  —  Aktive Geraeuschdaempfung [NACHT]"
+        if nacht_mode else "RANC  —  Aktive Geraeuschdaempfung",
         make_layout(input_list, output_list,
                     default_input=_def_in, default_output=_def_out,
                     default_gain=_saved_gain, default_wide=_saved_wide,
@@ -946,6 +956,29 @@ def main():
                     default_watchdog=_saved_watchdog),
         finalize=True, resizable=False, background_color=_BG,
     )
+
+    # ── Erweiterung #21: Nachtbetrieb-Aktivierung ────────────────────────────
+    if nacht_mode:
+        # Alle Popups im Nachtmodus in den Event-Log umleiten statt aufpoppen.
+        def _nacht_popup(*a, **kw):
+            _append_log(window,
+                        "[NACHT] " + str(a[0])[:120] if a else "[popup]")
+        sg.popup        = _nacht_popup
+        sg.popup_error  = _nacht_popup
+        sg.popup_yes_no = lambda *a, **kw: "No"
+        sg.popup_get_text = lambda *a, **kw: None
+
+        # Spektrogramm-Button im Nachtmodus deaktivieren (kein Tk-Fenster).
+        window["Spektrogramm oeffnen"].update(disabled=True)
+
+        # Auto-START nach 2 s: Audio-Loop anlaufen lassen, ohne dass jemand
+        # auf START klicken muss.
+        def _auto_start():
+            time.sleep(2.0)
+            window.write_event_value("START", None)
+        threading.Thread(target=_auto_start, daemon=True).start()
+        _append_log(window, "Nachtbetrieb aktiv — Auto-START in 2 s, "
+                            "Spektrogramm und Popups deaktiviert")
 
     # A/B-Wirksamkeitsmessung (Erweiterung #10): Callback-Closure registrieren.
     # audio_callback (sounddevice-Thread) ruft _ab_done_cb(db_val) auf —
@@ -1653,6 +1686,9 @@ def main():
 
         # ── SPEKTROGRAMM ──────────────────────────────────────────────────────
         elif event == "Spektrogramm oeffnen":
+            if nacht_mode:
+                _append_log(window, "Spektrogramm im Nachtbetrieb deaktiviert")
+                continue
             _ensure_spectrogram()
 
         # ── SPEKTROGRAMM ALS PNG (Erweiterung #6) ─────────────────────────────
