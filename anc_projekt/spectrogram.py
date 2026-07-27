@@ -59,7 +59,8 @@ HOP_S = HOP / config.SAMPLE_RATE
 N_COLS = int(round(TIME_SPAN_S / HOP_S))             # ~258 Spalten
 
 # FFT_N > HOP -> ueberlappende Fenster, kein Sample faellt in eine Luecke.
-FFT_N = 8192
+FFT_N = 16384   # 8192 → 16384: 2x bessere Freq-Aufloesung (2.69 Hz/Bin statt 5.38)
+                # fuer den 20-200 Hz ANC-Bereich: ~67 Bins statt ~33 — deutlich detaillierter
 
 # GEMEINSAME Farbskala fuer BEIDE Panels — nie pro Panel autoskalieren!
 DB_MIN, DB_MAX = -90.0, -20.0   # dBFS (plasma)
@@ -405,7 +406,7 @@ class SpectrogramWindow:
 
         # constrained_layout statt tight_layout: tight_layout kann keine
         # Colorbar, die an MEHRERE Achsen gebunden ist.
-        fig = Figure(figsize=(12.5, 4.6), dpi=100, facecolor=_BG_FIG,
+        fig = Figure(figsize=(14.0, 5.8), dpi=100, facecolor=_BG_FIG,
                      constrained_layout=True)
         self._fig = fig          # Erweiterung #6: savefig braucht die Referenz
         ax_in = fig.add_subplot(1, 2, 1)
