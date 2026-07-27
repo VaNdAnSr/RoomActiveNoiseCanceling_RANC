@@ -50,7 +50,7 @@ import config
 
 # ── Parameter ─────────────────────────────────────────────────────────
 FREQ_MIN = 20.0          # Hz, untere Anzeigegrenze
-FREQ_MAX = 4000.0        # Hz, obere Anzeigegrenze (Sprach-Harmoniken bis ~4kHz)
+FREQ_MAX = 500.0         # Hz, obere Anzeigegrenze — Fokus auf ANC-relevanten Bereich (20-500 Hz)
 TIME_SPAN_S = 30.0       # Sekunden Historie
 
 BLOCKS_PER_COLUMN = 10   # Buendelung: 10 Audio-Bloecke -> 1 Spalte
@@ -423,7 +423,14 @@ class SpectrogramWindow:
             for spine in ax.spines.values():
                 spine.set_edgecolor("#444")
             ax.set_xlim(-TIME_SPAN_S, 0)
+            # Logarithmische Y-Achse: gibt dem 20-200 Hz ANC-Band deutlich
+            # mehr visuelle Hoehe als eine lineare Skala. set_ylim NACH
+            # set_yscale setzen, sonst ignoriert matplotlib die Grenzen.
+            ax.set_yscale('log')
             ax.set_ylim(FREQ_MIN, FREQ_MAX)
+            ax.set_yticks([20, 30, 50, 80, 100, 150, 200, 300, 500])
+            ax.set_yticklabels(['20', '30', '50', '80', '100', '150', '200', '300', '500'],
+                               color='white', fontsize=8)
             ax.set_xticks([-30, -20, -10, 0])
             ax.set_xticklabels(["-30 s", "-20 s", "-10 s", "jetzt"])
             # Referenzlinie 50-Hz-Netzbrummen. Die ANC-Band-Linien sind KEINE
