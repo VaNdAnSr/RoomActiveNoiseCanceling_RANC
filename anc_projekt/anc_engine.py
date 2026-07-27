@@ -1,4 +1,5 @@
 import collections
+import time
 
 import numpy as np
 from scipy import signal
@@ -183,6 +184,22 @@ class FxLMSFilter:
         # ~200 ms Stummschaltung nach Divergenz-Reset (via _out_gain-Envelope)
         self._DIV_MUTE_N = max(1, int(0.2 * self.sample_rate / config.BLOCK_SIZE))
 
+        # ── Pattern-Gate (Erweiterung #24) ───────────────────────────────────
+        # Wenn aktiviert, gibt run() erst Anti-Signal aus, sobald der
+        # PatternLearner N NUISANCE-Ereignisse gemeldet hat (via open_pattern_gate).
+        # _pattern_gate_open ist ein einfaches bool — GIL-atomar:
+        #   Schreiben: Background-Thread (open_pattern_gate / close_pattern_gate)
+        #   Lesen:     Audio-Thread (run)
+        # Wenn Gate deaktiviert: _pattern_gate_open bleibt True (sofortiger Output).
+        _pg_enabled = getattr(config, 'PATTERN_GATE_ENABLED', False)
+        self._pattern_gate_enabled = bool(_pg_enabled)
+        self._pattern_gate_open    = not self._pattern_gate_enabled
+        # Gate-Timeout: Zeitstempel des letzten open_pattern_gate()-Aufrufs (monotonic, 0=nie).
+        # check_gate_timeout() schließt das Gate wenn > PATTERN_GATE_TIMEOUT_S seit dem letzten Event.
+        _to_s = getattr(config, 'PATTERN_GATE_TIMEOUT_S', 10.0)
+        self._pattern_gate_timeout_s = float(_to_s)
+        self._pattern_gate_ts        = 0.0
+
     # ── Frequenz-Gate (Erweiterung #5) ─────────────────────────────────────────
 
     def _build_band_slot(self, low, high):
@@ -239,6 +256,10 @@ class FxLMSFilter:
         self._rms_anti_ema       = 0.0
         self._clip_frac_ema      = 0.0
         self.divergence_detected = False
+        # Pattern-Gate: bei jedem (Neu-)Start schliessen (neues Lernen noetig)
+        if self._pattern_gate_enabled:
+            self._pattern_gate_open = False
+        self._pattern_gate_ts = 0.0
 
     def reset_weights(self):
         """
@@ -327,6 +348,36 @@ class FxLMSFilter:
                                      self._warmup_blocks + 1)
         self._gate_env = max(self._gate_env, self.gate_threshold * 2.0)
 
+    # ── Pattern-Gate (Erweiterung #24) ────────────────────────────────────────
+
+    def open_pattern_gate(self):
+        """Gate oeffnen und Timeout-Timer zuruecksetzen — ANC-Output ab sofort aktiv.
+        GIL-atomare Writes (bool + float): aus beliebigem Background-Thread aufrufbar,
+        NIE direkt aus dem Audio-Callback."""
+        self._pattern_gate_open = True
+        self._pattern_gate_ts   = time.monotonic()
+
+    def close_pattern_gate(self):
+        """Gate schliessen — nur bei manuellem Reset sinnvoll."""
+        self._pattern_gate_open = False
+
+    def check_gate_timeout(self):
+        """Gate-Timeout pruefen — NUR aus dem GUI/Meter-Thread aufrufen (NICHT Audio-Callback).
+        Schliesst das Pattern-Gate automatisch wenn seit dem letzten NUISANCE-Ereignis
+        mehr als PATTERN_GATE_TIMEOUT_S Sekunden vergangen sind.
+        GIL-atomares bool-Write: sicher aus dem Nicht-Audio-Thread."""
+        if not self._pattern_gate_enabled or not self._pattern_gate_open:
+            return
+        if self._pattern_gate_ts <= 0:
+            return
+        if time.monotonic() - self._pattern_gate_ts > self._pattern_gate_timeout_s:
+            self._pattern_gate_open = False
+
+    @property
+    def pattern_gate_open(self):
+        """Lese-Zugriff fuer die GUI (GIL-atomar)."""
+        return self._pattern_gate_open
+
     # ── Audio-Verarbeitung ─────────────────────────────────────────────────────
 
     def run(self, x_block):
@@ -370,6 +421,17 @@ class FxLMSFilter:
 
         # Lernphase: Filter einschwingen lassen, noch keine Ausgabe
         if self._blocks_processed <= self._warmup_blocks:
+            return np.zeros(len(x_block), dtype=np.float32)
+
+        # Pattern-Gate (Erweiterung #24): kein Anti-Signal wenn kein NUISANCE-Muster bestaetigt.
+        # BUG-01-FIX: Diese Pruefung fehlte — run() gab bisher IMMER ein Anti-Signal aus,
+        # auch fuer Raumrauschen / Luefterbass → Dauer-Brummen aus der Box.
+        # Gate oeffnet via open_pattern_gate() aus dem Meter-Thread (nach N NUISANCE-Events
+        # oder DB-Match beim Start); schliesst via check_gate_timeout() nach PATTERN_GATE_TIMEOUT_S.
+        if self._pattern_gate_enabled and not self._pattern_gate_open:
+            self._rms_smooth    *= self._GATE_DECAY
+            self._rms_fast      *= self._GATE_DECAY
+            self.attenuation_db  = float(self.attenuation_db * self._ATT_DECAY)
             return np.zeros(len(x_block), dtype=np.float32)
 
         # Transient-Detektor: schneller RMS > 4× langsamer Baseline (≈ +12 dB)

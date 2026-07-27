@@ -40,7 +40,7 @@ OUTPUT_CHANNEL = 0
 # -55 → -65 (2026-07-05): leiser Trittschall von oben liegt bei -65..-70 dBFS
 # und wurde vom Gate blockiert. Wird beim START adaptiv ueberschrieben, wenn
 # calibration.json einen Rauschboden enthaelt (Rauschboden + GATE_CAL_OFFSET_DB).
-GATE_THRESHOLD_DBFS = -65
+GATE_THRESHOLD_DBFS = -40
 
 # Adaptiver Gate-Offset ueber dem kalibrierten Rauschboden (dB).
 # 10 → 6 dB (2026-07-05): leiser Trittschall-Bass kam sonst nicht durchs Gate.
@@ -120,7 +120,7 @@ PRED_MAX_CV            = 0.25   # Variationskoeffizient-Schwelle fuer Template-W
 PRED_SAFETY_MS         = 20.0   # Timer feuert so viel FRUEHER (Windows-Tick ~15.6 ms)
 PRED_MISS_LIMIT        = 2      # Fehlprognosen in Folge -> Reset + Wiedergabe-Stopp
 PRED_HIT_TOL_FRAC      = 0.25   # |Ist - Soll| < 25 % des Strides = Treffer
-PRED_LATENCY_OFFSET_MS = 230.7    # gemessen via Erweiterung #14 (Chirp-Korrelation)
+PRED_LATENCY_OFFSET_MS = 229.7    # gemessen via Erweiterung #14 (Chirp-Korrelation)
                                 # wird per "Latenz messen"-Button automatisch aktualisiert
 PRED_PERSIST_EVERY     = 10     # alle N Intervalle Timing-Statistik in die DB schreiben
 
@@ -144,3 +144,13 @@ FOOTSTEP_NOISE_TYPE    = "footstep_waveform"   # noise_type in patterns-Tabelle
 # werden kohärent gemittelt → SNR steigt um √N.
 # 1 = kein Mehraufwand, 3 = +4.8 dB SNR-Gewinn (~9 s extra).
 CALIBRATION_SWEEPS = 3
+
+# ── Pattern-Gate (Erweiterung #24) ────────────────────────────────────
+# Wenn True: FxLMSFilter gibt erst dann Anti-Signal aus, sobald der
+# PatternLearner PATTERN_GATE_MIN_DETECTIONS NUISANCE-Ereignisse gezaehlt
+# hat (Impact-Klassifikation ODER 5-s-Fenster mit NUISANCE-Label).
+# False = bisheriges Verhalten (sofortiger Output nach Warmup).
+# Bekannte Muster aus der Datenbank oeffnen das Gate sofort (kein Warten).
+PATTERN_GATE_ENABLED        = True
+PATTERN_GATE_MIN_DETECTIONS = 3   # N NUISANCE-Erkennungen bis ANC aktiv
+PATTERN_GATE_TIMEOUT_S      = 10.0  # Gate schließt sich automatisch N Sekunden nach letztem NUISANCE-Event

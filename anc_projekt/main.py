@@ -42,6 +42,7 @@ spectrogram: SpectrogramWindow = None
 pattern_db: PatternDB = None
 pattern_learner: PatternLearner = None
 _trittschall_count = 0
+_pg_nuisance_count = 0    # NUISANCE-Erkennungen seit letztem START (Pattern-Gate, Erw. #24)
 _prev_rms = 0.0
 # BUG-05 fix: flag to prevent timer-chain multiplication on repeated START
 _log_timer_active = False
@@ -231,6 +232,12 @@ def audio_callback(x_block):
     # ohne aktive Notches wird x_block ohne Kopie durchgereicht.
     x_nf = _notch_bank.process(x_block)
     y = anc_filter.run(x_nf)
+    # ECHO-HINWEIS — Latenz ist eine Hardware-Grenze, KEIN Software-Bug:
+    # MME-Gesamtlatenz Input→Output ca. 200-230 ms (STREAM_LATENCY=0.1 je Richtung +
+    # BLOCK_SIZE/SR = 11.6 ms). Original-Klopfer bei t=0 (Luft direkt hörbar),
+    # invertierte Kopie aus der Box erst bei t+~200 ms → klingt wie Echo/Reproduktion.
+    # Abhilfe: ASIO-Treiber (<10 ms Latenz). PRED_LATENCY_OFFSET_MS=230.7 ms kompensiert
+    # das nur für RHYTHMISCHE Muster (prädiktiver ANC); einzelnes Klopfen = kein Fix.
 
     # Lernmodus (Erweiterung #8): Gegenschall stumm — Filterzustand
     # (Gewichte, Warmup, zi) laeuft intern normal weiter. Visualizer und
@@ -861,7 +868,7 @@ def _detect_tonal_freqs(duration_s=2.0, top_n=3):
 # ── Main ──────────────────────────────────────────────────────────────────────
 def main():
     global audio_io, anc_filter, visualizer, spectrogram, pattern_db, pattern_learner
-    global _trittschall_count, _log_timer_active, _meter_timer_active, _db_history, _rms_history
+    global _trittschall_count, _pg_nuisance_count, _log_timer_active, _meter_timer_active, _db_history, _rms_history
     global _last_logged_events
     global _rec_buffer, _rec_busy, _mic_gain, _mic_check_active, _gate_dbfs
     global _freq_low, _freq_high, _band_pending, _band_last_change
@@ -1196,6 +1203,7 @@ def main():
                 )
                 anc_filter.start()
                 _trittschall_count = 0
+                _pg_nuisance_count = 0              # Erw. #24: NUISANCE-Zähler zurücksetzen
                 _last_logged_events = 0             # Erw. #13: Delta-Basis fuer log_status()
                 _db_history.clear()
                 _rms_history.clear()
@@ -1238,12 +1246,14 @@ def main():
                             match = pl.try_early_match()
                             if match is not None:
                                 af.preload_weights(match["weights"])
+                                af.open_pattern_gate()   # DB-Match → Gate sofort öffnen (Erw. #24)
                                 return
                             time.sleep(0.01)
                         time.sleep(0.5)  # feed() hat jetzt sicher vollen Puffer
                         match = pl.try_match_and_load()
                         if match is not None:
                             af.set_weights(match["weights"])
+                            af.open_pattern_gate()   # DB-Match → Gate sofort öffnen (Erw. #24)
                     threading.Thread(target=_do_initial_match, daemon=True).start()
 
                     # ── Erweiterung #16: StepPredictor pro Session ────────
@@ -2148,9 +2158,17 @@ def main():
                     if lbl == nc.NUISANCE:
                         window["-CLASSIFIER-"].update("Stoergeraeusch erkannt",
                                                        text_color=_GRN)
+                        # Pattern-Gate (Erw. #24): Gate öffnen sobald MIN_DETECTIONS NUISANCE-Events
+                        if anc_filter is not None:
+                            _pg_nuisance_count += 1
+                            if _pg_nuisance_count >= config.PATTERN_GATE_MIN_DETECTIONS:
+                                anc_filter.open_pattern_gate()   # refresht auch den Timeout-Timer
                     elif lbl not in (nc.SPEECH, nc.MUSIC, nc.UNKNOWN):
                         window["-CLASSIFIER-"].update(nc.label_de(lbl),
                                                        text_color=_DIM)
+                # Gate-Timeout pruefen (Erw. #24): schließt Gate wenn NUISANCE > TIMEOUT_S weg
+                if anc_filter is not None:
+                    anc_filter.check_gate_timeout()
                 if step_predictor is not None:
                     ps = step_predictor.get_status()
                     if ps["stride_ms"]:
