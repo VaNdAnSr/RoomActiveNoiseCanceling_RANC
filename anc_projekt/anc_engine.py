@@ -121,7 +121,11 @@ class FxLMSFilter:
         # pro Block und schreibt zi in DENSELBEN Slot zurueck.
         self.freq_low  = float(freq_low  if freq_low  is not None else config.FREQ_LOW)
         self.freq_high = float(freq_high if freq_high is not None else config.FREQ_HIGH)
-        self._bp_slot  = self._build_band_slot(self.freq_low, self.freq_high)
+        self._bp_slot     = self._build_band_slot(self.freq_low, self.freq_high)
+        # Output-Bandpass: separater Slot (eigener zi-State), damit Eingangs- und
+        # Ausgangsfilter sich nicht gegenseitig stören. Filtert y_block VOR der
+        # Ausgabe → Speaker gibt NIEMALS Frequenzen außerhalb FREQ_LOW–FREQ_HIGH aus.
+        self._bp_out_slot = self._build_band_slot(self.freq_low, self.freq_high)
 
         # Gate-Schwelle: konfigurierbar (z.B. adaptiv aus Kalibrierung:
         # Rauschboden + 10 dB). Feste -40 dBFS waren fuer typische Raum-
@@ -227,7 +231,8 @@ class FxLMSFilter:
         if not (0.0 < low < high):
             raise ValueError("FREQ_LOW muss > 0 und < FREQ_HIGH sein")
         self.freq_low, self.freq_high = low, high
-        self._bp_slot = self._build_band_slot(low, high)   # EIN Assignment
+        self._bp_slot     = self._build_band_slot(low, high)   # EIN Assignment
+        self._bp_out_slot = self._build_band_slot(low, high)   # Output-Filter ebenfalls
 
     # ── Lifecycle ──────────────────────────────────────────────────────────────
 
@@ -240,6 +245,7 @@ class FxLMSFilter:
 
     def reset(self):
         self._bp_slot          = self._build_band_slot(self.freq_low, self.freq_high)
+        self._bp_out_slot      = self._build_band_slot(self.freq_low, self.freq_high)
         self.attenuation_db    = 0.0
         self._gain             = 1.0
         self._blocks_processed = 0
@@ -272,7 +278,8 @@ class FxLMSFilter:
         self._delay_buf.clear()                # Delay-Buffer leeren ...
         self._delay_buf.extend([0.0] * self._secondary_path_delay)  # ... und mit Stille fuellen
         # Bandpass-Zustand neutralisieren (Slot-Swap — Audio-Thread-sicher)
-        self._bp_slot = self._build_band_slot(self.freq_low, self.freq_high)
+        self._bp_slot     = self._build_band_slot(self.freq_low, self.freq_high)
+        self._bp_out_slot = self._build_band_slot(self.freq_low, self.freq_high)
         self._rms_anti_ema  = 0.0
         self._clip_frac_ema = 0.0
         self.attenuation_db = 0.0
@@ -483,6 +490,16 @@ class FxLMSFilter:
         # Letzten `delay` Samples als neuen Buffer-Zustand speichern
         self._delay_buf.clear()
         self._delay_buf.extend(combined[len(clipped):].tolist())
+
+        # Output-Bandpass (CRITICAL FIX): verhindert dass Breitband-Artefakte aus dem
+        # Delay-Buffer oder Diskontinuitäten bei reset_weights() den Speaker erreichen.
+        # Eigener Slot (_bp_out_slot) — lock-frei wie der Input-Slot.
+        out_slot = self._bp_out_slot
+        output_f, zi_out = signal.sosfilt(out_slot[0],
+                                          output.astype(np.float64),
+                                          zi=out_slot[1])
+        out_slot[1] = zi_out
+        output = np.clip(output_f, -0.9, 0.9).astype(np.float32)
 
         # Konvergenz-Proxy (0-30 → GUI skaliert auf 0-100 %).
         # Ohne Fehler-Mikrofon ist echte Daempfung nicht messbar.

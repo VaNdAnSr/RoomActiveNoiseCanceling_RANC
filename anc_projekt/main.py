@@ -33,6 +33,7 @@ from step_predictor import StepPredictor, AntiSignalBuffer
 import noise_classifier as nc
 from event_logger import LOG as event_log
 from tonal_anc import TonalSynthesizer
+from analytics import Analytics
 
 # ── Global state ──────────────────────────────────────────────────────────────
 audio_io: AudioIO = None
@@ -41,6 +42,7 @@ visualizer: Visualizer = None
 spectrogram: SpectrogramWindow = None
 pattern_db: PatternDB = None
 pattern_learner: PatternLearner = None
+analytics: Analytics = None
 _trittschall_count = 0
 _pg_nuisance_count = 0    # NUISANCE-Erkennungen seit letztem START (Pattern-Gate, Erw. #24)
 _prev_rms = 0.0
@@ -218,7 +220,8 @@ def audio_callback(x_block):
     global _ab_running, _ab_phase, _ab_cycle, _ab_blocks
     global _ab_sum_on, _ab_sum_off, _ab_n_on, _ab_n_off, _ab_done_cb
     global _last_callback_ts
-    _last_callback_ts = time.time()   # Watchdog-Heartbeat — muss ganz am Anfang stehen
+    _cb_t0 = time.monotonic()          # Analytics: Callback-Dauer messen
+    _last_callback_ts = time.time()    # Watchdog-Heartbeat — muss ganz am Anfang stehen
     if anc_filter is None:
         return np.zeros(len(x_block), dtype=np.float32)
     if _mic_gain != 1.0:
@@ -326,6 +329,25 @@ def audio_callback(x_block):
         status = anc_filter.get_status()
         pattern_learner.feed(x_nf, anc_filter.get_weights(), status["attenuation_db"])
 
+    # Analytics: Block-Daten non-blocking einreihen (nur put_nowait — kein I/O hier).
+    # Muss VOR dem Visualizer-Feed stehen (rms / y sind hier noch frisch berechnet).
+    if analytics is not None:
+        try:
+            analytics.push_block({
+                "timestamp":            time.time(),
+                "input_rms":            rms,
+                "output_rms":           float(np.sqrt(np.mean(y ** 2))),
+                "suppression_db":       anc_filter.attenuation_db,
+                "gate_open":            rms > anc_filter.gate_threshold,
+                "divergence_flag":      anc_filter.divergence_detected,
+                "classifier_label":     (pattern_learner.get_last_classification()[0]
+                                         if pattern_learner else ""),
+                "callback_duration_ms": (time.monotonic() - _cb_t0) * 1000.0,
+                "filter_norm":          anc_filter.get_status()["filter_norm"],
+            })
+        except Exception:
+            pass  # Analytics darf Callback niemals blockieren oder crashen
+
     if visualizer is not None:
         status = anc_filter.get_status()
         lat = audio_io.latency_ms if audio_io else 0.0
@@ -360,8 +382,8 @@ def log_status():
         try:
             with open(config.LOG_FILE, "r", encoding="utf-8") as f:
                 head = f.readline() + f.readline()
-            if "events_delta" in head:
-                header_needed = False               # schon neues Format
+            if "pattern_gate_open" in head:
+                header_needed = False               # aktuelles Format (v3)
             else:
                 os.replace(config.LOG_FILE,         # Altformat wegrotieren
                            config.LOG_FILE.replace(".csv", "_alt.csv"))
@@ -373,6 +395,12 @@ def log_status():
         delta = _trittschall_count
     _last_logged_events = _trittschall_count
 
+    # Zusätzliche Metriken: Input-RMS und Gate-Status
+    rms_db_now = round(20.0 * np.log10(max(_current_input_rms, 1e-10)), 2)
+    gate_now   = int(anc_filter is not None and
+                     _current_input_rms > anc_filter.gate_threshold)
+    pg_open    = int(anc_filter is not None and anc_filter.pattern_gate_open)
+
     try:
         with open(config.LOG_FILE, "a", newline="", encoding="utf-8") as f:
             writer = csv.writer(f)
@@ -380,12 +408,16 @@ def log_status():
                 f.write("# attenuation_db = Konvergenz-Proxy (Filterkonvergenz"
                         " 0-30), KEIN kalibrierter dB-Daempfungswert\n")
                 writer.writerow(["timestamp", "attenuation_db",
-                                 "events_delta", "mu"])
+                                 "events_delta", "mu",
+                                 "input_rms_db", "gate_open", "pattern_gate_open"])
             writer.writerow([
                 datetime.now().isoformat(timespec="seconds"),
                 round(status["attenuation_db"], 2),
                 delta,
                 round(status["mu"], 6),
+                rms_db_now,
+                gate_now,
+                pg_open,
             ])
     except OSError:
         pass                     # Datei gesperrt (Excel) — Eintrag entfaellt
@@ -867,7 +899,7 @@ def _detect_tonal_freqs(duration_s=2.0, top_n=3):
 
 # ── Main ──────────────────────────────────────────────────────────────────────
 def main():
-    global audio_io, anc_filter, visualizer, spectrogram, pattern_db, pattern_learner
+    global audio_io, anc_filter, visualizer, spectrogram, pattern_db, pattern_learner, analytics
     global _trittschall_count, _pg_nuisance_count, _log_timer_active, _meter_timer_active, _db_history, _rms_history
     global _last_logged_events
     global _rec_buffer, _rec_busy, _mic_gain, _mic_check_active, _gate_dbfs
@@ -1215,6 +1247,12 @@ def main():
                                    process_callback=audio_callback)
                 audio_io.start()
 
+                # Analytics: pro Session neu instanziieren (saubere Session-Stats)
+                analytics = Analytics()
+                analytics.start()
+                analytics.on_anomaly = lambda typ, msg: window.write_event_value(
+                    "-ANALYTICS-WARN-", (typ, msg))
+
                 if visualizer is None:
                     visualizer = Visualizer()
 
@@ -1354,6 +1392,14 @@ def main():
                     step_predictor.stop()
                     step_predictor = None
                 _anti_buf.clear()
+                # Analytics stoppen + Session-Report erstellen (non-blocking: eigener Thread)
+                if analytics is not None:
+                    try:
+                        report = analytics.stop()
+                        if report:
+                            window.write_event_value("-ANALYTICS-REPORT-", report)
+                    except Exception:
+                        pass
                 window.write_event_value("-STOP_DONE-", None)
 
             threading.Thread(target=_do_stop, daemon=True).start()
@@ -2101,6 +2147,11 @@ def main():
                     step_predictor.stop()
                     step_predictor = None
                 _anti_buf.clear()
+                if analytics is not None:
+                    try:
+                        analytics.stop()
+                    except Exception:
+                        pass
                 window.write_event_value("-WATCHDOG-STOPPED-", None)
 
             threading.Thread(target=_do_watchdog_stop, daemon=True).start()
@@ -2108,6 +2159,19 @@ def main():
         elif event == "-WATCHDOG-STOPPED-":
             # Stream erfolgreich gestoppt — automatischer Neustart via START-Handler
             window.write_event_value("START", None)
+
+        # ── ANALYTICS ─────────────────────────────────────────────────────────
+        elif event == "-ANALYTICS-WARN-":
+            typ, msg = values[event]
+            _append_log(window, f"⚠ Analytics [{typ}]: {msg[:120]}")
+
+        elif event == "-ANALYTICS-REPORT-":
+            report = values[event]
+            recs = report.get("recommendations", [])
+            if recs and recs[0] != "Keine Auffaelligkeiten. System lief stabil.":
+                # Nur wenn Handlungsempfehlungen vorhanden — kein Popup bei OK
+                summary = "\n• ".join(recs[:3])
+                _append_log(window, f"Session-Report: {summary[:200]}")
 
         # ── METER TICK ────────────────────────────────────────────────────────
         elif event == "-METER-":
