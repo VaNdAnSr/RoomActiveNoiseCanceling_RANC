@@ -1,0 +1,16 @@
+# Python
+__pycache__/
+*.pyc
+
+# Claude Code lokale Einstellungen
+.claude/
+
+# Laufzeitdaten (geraete-/raumspezifisch, privat)
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.csv
+anc_projekt/calibration.json
+anc_projekt/noise_db/
+anc_projekt/diagnostic_*.txt
